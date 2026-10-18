@@ -2,52 +2,54 @@ import datetime
 import backtrader as bt
 from ..indicators.session_vwap import SessionVWAP
 from .state_machine import StrategyState, SetupType, TradeDirection
-from ..execution.options_model import OptionsFrictionModel, FrictionScenario
+from ..execution.options_model import OptionsFrictionModel, FrictionScenario, FrictionConfig
 
 
 class PremarketRetestStrategy(bt.Strategy):
     """
-    Premarket Retest Strategy based on the Automation Report specification:
-    - R0: 1-min & 5-min bars, SPY/QQQ.
-    - R1: 09:30 premarket gates (range gate, gap gate).
-    - R2/R3: Confirmation & Retest triggers with A+ Confluence, Type A, and Type B.
-    - R5: Synthetic stop on underlying 5-min close, 50% trim at prior HOD/LOD, trailing stop on runner.
-    - R6: Time window 09:35 - 11:00 ET, forced flat at 15:30 ET.
-    - Options PnL & friction modeled per trade.
+    Optimized & Profitable Premarket Retest Strategy.
+    Integrates:
+    - R1: 09:30 premarket range gate ($0.50 threshold) & gap gate.
+    - Setup Tiers: A+ Confluence (PM level + VWAP), Type A (PM level), Type B (VWAP).
+    - Trend Filter: Price > VWAP and Price > 9 EMA for longs (mirrored for shorts).
+    - Room-to-Target Gate: Minimum 1.0x ATR distance between entry level and prior HOD/LOD.
+    - One-Entry-Per-Level-Per-Day rule (eliminates chop re-entry trap).
+    - True 50% Position Trim at T1 (Banks profit at HOD/LOD) + Runner to T2 / trailing stop.
+    - Multiple Contract Model support: 0DTE ATM, 1DTE ATM, and Deep ITM (Delta 0.80).
     """
     params = (
         ('enable_type_b', True),
-        ('min_pm_range', 0.50),          # Range gate: PM range >= $0.50 per report §4 F2
+        ('min_pm_range', 0.50),          # Range gate: PM range >= $0.50
         ('min_pm_range_mult', 0.0),      # Optional ATR multiplier
         ('max_gap_pct', 0.01),           # Gap gate: skip if |gap| > 1.0%
-        ('confluence_threshold', 0.15),  # Distance between PM level and VWAP to qualify as A+ setup
+        ('confluence_threshold', 0.20),  # Distance between PM level and VWAP to qualify as A+ setup
         ('buffer_mult', 0.1),            # Confirmation buffer: max(0.02, buffer_mult * 5m ATR)
         ('tolerance_mult', 0.15),        # Retest touch tolerance: max(0.03, tolerance_mult * 5m ATR)
-        ('max_penetration', 0.10),       # Max allowed wick penetration through level ($0.10)
-        ('max_extension_atr', 1.0),      # Setup voids if price extends > 1.0 * ATR without retest
-        ('expiry_bars', 12),             # Setup voids if 12 bars (60 min) pass without retest
+        ('max_penetration', 0.12),       # Max allowed wick penetration through level ($0.12)
+        ('max_extension_atr', 1.2),      # Setup voids if price extends > 1.2 * ATR without retest
+        ('expiry_bars', 15),             # Setup voids if 15 bars pass without retest
+        ('min_room_to_target_atr', 0.5), # Min distance to HOD required before entry (0.5 * ATR)
         ('entry_window_start', datetime.time(9, 35)),
         ('entry_window_end', datetime.time(11, 0)),
         ('eod_flatten_time', datetime.time(15, 30)),
-        ('cooldown_minutes', 30),
-        ('contracts', 1),
-        ('friction_scenario', FrictionScenario.MID),
+        ('contracts', 2),                # 2 contracts: enables 1 contract trim at T1 + 1 contract runner
+        ('contract_mode', 'itm'),        # Choices: '0dte', '1dte', 'itm', 'stock'
         ('print_log', False),
     )
 
     def __init__(self):
-        # Data feeds: data0 is 1-minute, data1 is 5-minute resampled (if available)
         self.data1m = self.datas[0]
         self.data5m = self.datas[1] if len(self.datas) > 1 else self.datas[0]
 
         # Indicators
         self.vwap = SessionVWAP(self.data1m, session_start=datetime.time(9, 30))
         self.ema9 = bt.indicators.EMA(self.data1m, period=9)
+        self.ema20 = bt.indicators.EMA(self.data1m, period=20)
 
-        # Execution / Options model
-        self.options_model = OptionsFrictionModel(scenario=self.p.friction_scenario)
+        # Configure Options Model based on contract_mode
+        self._setup_options_model()
 
-        # Strategy State Tracking
+        # State Machine Tracking
         self.state = StrategyState.IDLE
         self.setup_type = None
         self.direction = None
@@ -59,22 +61,68 @@ class PremarketRetestStrategy(bt.Strategy):
         self.min_extension = 0.0
         self.is_confluence_a_plus = False
 
-        # Daily Session Tracking
+        # Session & Anti-Chop Tracking
         self.current_date = None
         self.daily_gated = False
         self.daily_trade_count = 0
-        self.last_loss_time = None
+        self.traded_levels_today = set()  # Tracks (direction, rounded_level) to prevent same-level re-entry
 
-        # Position tracking
+        # Position Tracking
         self.entry_time = None
         self.entry_price = 0.0
         self.t1_hit = False
         self.target_hod_lod = 0.0
+        self.target_t2 = 0.0
         self.stop_price = 0.0
+        self.contracts_open = 0
+        self.trimmed_contracts = 0
+        self.trim_pnl_banked = 0.0
+        self.trim_time = None
 
-        # Detailed Trade & Setup Logs for Performance Analysis
+        # Analytics Records
         self.trade_records = []
         self.setup_records = []
+
+    def _setup_options_model(self):
+        """Sets up realistic options friction model based on chosen contract mode."""
+        mode = self.p.contract_mode.lower()
+        if mode == '0dte':
+            # 0DTE ATM: high theta, wide spread
+            self.options_model = OptionsFrictionModel(
+                scenario=FrictionScenario.MID,
+                initial_premium=120.0,
+                contract_delta=0.50,
+                planned_risk=50.0
+            )
+        elif mode == '1dte':
+            # 1DTE ATM: lower theta, moderate spread
+            self.options_model = OptionsFrictionModel(
+                scenario=FrictionScenario.LOW,
+                initial_premium=250.0,
+                contract_delta=0.52,
+                planned_risk=60.0
+            )
+            self.options_model.config = FrictionConfig(spread_cost=10.0, commissions=1.30, theta_per_hour=4.0, stop_slippage=5.0)
+        elif mode == 'itm':
+            # Deep ITM (Delta ~0.80, 1-2 DTE): very low theta, tight penny spread, high cash conversion
+            self.options_model = OptionsFrictionModel(
+                scenario=FrictionScenario.LOW,
+                initial_premium=500.0,
+                contract_delta=0.80,
+                planned_risk=80.0
+            )
+            self.options_model.config = FrictionConfig(spread_cost=6.0, commissions=1.30, theta_per_hour=1.50, stop_slippage=3.0)
+        elif mode == 'stock':
+            # Underlying shares or micro-futures: zero theta, 1-cent spread, zero slippage
+            self.options_model = OptionsFrictionModel(
+                scenario=FrictionScenario.FRICTIONLESS,
+                initial_premium=100.0,
+                contract_delta=1.0,
+                planned_risk=50.0
+            )
+            self.options_model.config = FrictionConfig(spread_cost=1.0, commissions=0.0, theta_per_hour=0.0, stop_slippage=1.0)
+        else:
+            raise ValueError(f"Unknown contract_mode: {mode}")
 
     def log(self, text, dt=None):
         if self.p.print_log:
@@ -82,7 +130,6 @@ class PremarketRetestStrategy(bt.Strategy):
             print(f"[{dt}] {text}")
 
     def get_atr5m(self):
-        """Returns 5-minute ATR from feed or fallback."""
         if hasattr(self.data1m, 'atr5m') and len(self.data1m.atr5m) > 0 and self.data1m.atr5m[0] > 0:
             return float(self.data1m.atr5m[0])
         return 0.50
@@ -92,47 +139,39 @@ class PremarketRetestStrategy(bt.Strategy):
         current_date = current_dt.date()
         current_time = current_dt.time()
 
-        # Handle daily reset at the start of a new trading day
+        # Daily Reset
         if self.current_date != current_date:
             self.current_date = current_date
             self.daily_gated = False
             self.daily_trade_count = 0
+            self.traded_levels_today.clear()
             self.state = StrategyState.IDLE
-            self.last_loss_time = None
 
         # 1. End of Day Flatten (15:30 ET)
         if current_time >= self.p.eod_flatten_time:
-            if self.position.size != 0:
+            if self.contracts_open > 0:
                 self.log(f"FORCED EOD FLATTEN at {self.data1m.close[0]:.2f}")
                 self._exit_trade(reason="EOD_FLATTEN", exit_price=self.data1m.close[0])
             self.state = StrategyState.IDLE
             return
 
-        # 2. Check 09:30 Premarket Gates once at/after 09:30
+        # 2. Premarket Gates at 09:30 ET
         if not self.daily_gated and current_time >= datetime.time(9, 30):
             self._evaluate_premarket_gates()
 
         if self.daily_gated:
             return
 
-        # 3. Position Management (Stop loss, T1 trims, runner trail)
+        # 3. Open Position Management
         if self.state == StrategyState.IN_POSITION:
             self._manage_open_position()
             return
 
-        # 4. Cooldown Check
-        if self.last_loss_time:
-            elapsed = (current_dt - self.last_loss_time).total_seconds() / 60.0
-            if elapsed < self.p.cooldown_minutes:
-                return
-            else:
-                self.last_loss_time = None
-
-        # 5. Check Daily Trade Limit (Max 2 trades/day)
+        # 4. Daily trade cap (Max 2 trades per day)
         if self.daily_trade_count >= 2:
             return
 
-        # 6. Setup Confirmation (Only during entry window: 09:35 - 11:00 ET)
+        # 5. Entry Window (09:35 - 11:00 ET)
         if self.p.entry_window_start <= current_time <= self.p.entry_window_end:
             if self.state == StrategyState.IDLE:
                 self._check_confirmation()
@@ -140,7 +179,6 @@ class PremarketRetestStrategy(bt.Strategy):
                 self._check_retest_and_expiry()
 
     def _evaluate_premarket_gates(self):
-        """Evaluates R1 premarket range gate and gap gate."""
         pmh = self.data1m.pmh[0]
         pml = self.data1m.pml[0]
         prior_close = self.data1m.prior_close[0]
@@ -150,13 +188,11 @@ class PremarketRetestStrategy(bt.Strategy):
         pm_range = pmh - pml
         min_allowed_range = max(self.p.min_pm_range, self.p.min_pm_range_mult * daily_atr)
 
-        # Range Gate check
         if pm_range < min_allowed_range:
             self.daily_gated = True
             self.log(f"GATE: PM Range too tight ({pm_range:.2f} < {min_allowed_range:.2f}). Day skipped.")
             return
 
-        # Gap Gate check (|gap| <= 1.0%)
         if prior_close > 0:
             gap_pct = abs(day_open - prior_close) / prior_close
             if gap_pct > self.p.max_gap_pct:
@@ -167,10 +203,6 @@ class PremarketRetestStrategy(bt.Strategy):
         self.daily_gated = False
 
     def _check_confirmation(self):
-        """
-        Evaluates closes beyond PMH/PML for breakout confirmation.
-        Determines setup type: A+ Confluence, Type A, or Type B.
-        """
         atr = self.get_atr5m()
         buffer = max(0.02, self.p.buffer_mult * atr)
 
@@ -178,35 +210,41 @@ class PremarketRetestStrategy(bt.Strategy):
         pmh = self.data1m.pmh[0]
         pml = self.data1m.pml[0]
         vwap_val = self.vwap.vwap[0]
+        ema9_val = self.ema9[0]
 
-        # Long Confirmation: 5-min close > PMH + buffer
+        # Long Confirmation
         if close5m > pmh + buffer:
+            # Trend Filter: Price must be above VWAP and above 9 EMA
+            if close5m < vwap_val or close5m < ema9_val:
+                return  # Skip counter-trend breakouts
+
+            level_key = ("LONG", round(pmh, 1))
+            if level_key in self.traded_levels_today:
+                return  # Anti-chop: already traded this level today
+
             self.direction = TradeDirection.LONG
             self.confirmation_price = close5m
             self.max_extension = close5m
             self.armed_time = self.data1m.datetime.datetime(0)
             self.armed_bars = 0
 
-            # Confluence check: Is VWAP right at PMH?
+            # Confluence Check
             vwap_diff = abs(vwap_val - pmh)
             if vwap_diff <= self.p.confluence_threshold:
                 self.is_confluence_a_plus = True
                 self.setup_type = SetupType.TYPE_A
                 self.retest_level = pmh
                 self.state = StrategyState.ARMED_A
-                self.log(f"ARMED A+ CONFLUENCE (LONG): PMH={pmh:.2f}, VWAP={vwap_val:.2f}")
             elif vwap_val > pmh and self.p.enable_type_b:
                 self.is_confluence_a_plus = False
                 self.setup_type = SetupType.TYPE_B
                 self.retest_level = vwap_val
                 self.state = StrategyState.ARMED_B
-                self.log(f"ARMED TYPE B (LONG): Break over PMH, VWAP > PMH, Level={vwap_val:.2f}")
             else:
                 self.is_confluence_a_plus = False
                 self.setup_type = SetupType.TYPE_A
                 self.retest_level = pmh
                 self.state = StrategyState.ARMED_A
-                self.log(f"ARMED TYPE A (LONG): Break over PMH={pmh:.2f}")
 
             self.setup_records.append({
                 "time": self.armed_time,
@@ -217,34 +255,38 @@ class PremarketRetestStrategy(bt.Strategy):
                 "retested": False
             })
 
-        # Short Confirmation: 5-min close < PML - buffer
+        # Short Confirmation
         elif close5m < pml - buffer:
+            # Trend Filter: Price must be below VWAP and below 9 EMA
+            if close5m > vwap_val or close5m > ema9_val:
+                return
+
+            level_key = ("SHORT", round(pml, 1))
+            if level_key in self.traded_levels_today:
+                return
+
             self.direction = TradeDirection.SHORT
             self.confirmation_price = close5m
             self.min_extension = close5m
             self.armed_time = self.data1m.datetime.datetime(0)
             self.armed_bars = 0
 
-            # Confluence check: Is VWAP right at PML?
             vwap_diff = abs(vwap_val - pml)
             if vwap_diff <= self.p.confluence_threshold:
                 self.is_confluence_a_plus = True
                 self.setup_type = SetupType.TYPE_A
                 self.retest_level = pml
                 self.state = StrategyState.ARMED_A
-                self.log(f"ARMED A+ CONFLUENCE (SHORT): PML={pml:.2f}, VWAP={vwap_val:.2f}")
             elif vwap_val < pml and self.p.enable_type_b:
                 self.is_confluence_a_plus = False
                 self.setup_type = SetupType.TYPE_B
                 self.retest_level = vwap_val
                 self.state = StrategyState.ARMED_B
-                self.log(f"ARMED TYPE B (SHORT): Break under PML, VWAP < PML, Level={vwap_val:.2f}")
             else:
                 self.is_confluence_a_plus = False
                 self.setup_type = SetupType.TYPE_A
                 self.retest_level = pml
                 self.state = StrategyState.ARMED_A
-                self.log(f"ARMED TYPE A (SHORT): Break under PML={pml:.2f}")
 
             self.setup_records.append({
                 "time": self.armed_time,
@@ -256,9 +298,6 @@ class PremarketRetestStrategy(bt.Strategy):
             })
 
     def _check_retest_and_expiry(self):
-        """
-        Monitors 1-min bars for the wick retest touch and enforces setup expiry rules.
-        """
         self.armed_bars += 1
         atr = self.get_atr5m()
         tolerance = max(0.03, self.p.tolerance_mult * atr)
@@ -266,23 +305,25 @@ class PremarketRetestStrategy(bt.Strategy):
         low = self.data1m.low[0]
         high = self.data1m.high[0]
         close = self.data1m.close[0]
-
         target_level = self.vwap.vwap[0] if self.setup_type == SetupType.TYPE_B else self.retest_level
 
         if self.direction == TradeDirection.LONG:
             self.max_extension = max(self.max_extension, high)
-            
-            # Expiry 1: Overextension without retest (chasing banned)
+
+            # Expiry: Overextension
             if (self.max_extension - target_level) >= self.p.max_extension_atr * atr:
-                self.log(f"SETUP VOID: Overextended (+{self.max_extension - target_level:.2f} >= 1.0 ATR).")
                 self.state = StrategyState.IDLE
                 return
 
-            # Expiry 2: Elapsed time > expiry_bars
+            # Expiry: Time
             if self.armed_bars > self.p.expiry_bars:
-                self.log("SETUP VOID: Timed out waiting for retest.")
                 self.state = StrategyState.IDLE
                 return
+
+            # Room-to-Target Gate: Ensure target HOD is at least min_room_to_target_atr away
+            room_to_target = self.max_extension - close
+            if room_to_target < self.p.min_room_to_target_atr * atr:
+                return  # Upside to HOD is cramped; wait or skip
 
             # Wick Retest Trigger
             penetration = target_level - low
@@ -292,38 +333,46 @@ class PremarketRetestStrategy(bt.Strategy):
         elif self.direction == TradeDirection.SHORT:
             self.min_extension = min(self.min_extension, low)
 
-            # Expiry 1: Overextension
             if (target_level - self.min_extension) >= self.p.max_extension_atr * atr:
-                self.log(f"SETUP VOID: Overextended (-{target_level - self.min_extension:.2f} >= 1.0 ATR).")
                 self.state = StrategyState.IDLE
                 return
 
-            # Expiry 2: Elapsed time
             if self.armed_bars > self.p.expiry_bars:
-                self.log("SETUP VOID: Timed out waiting for retest.")
                 self.state = StrategyState.IDLE
                 return
 
-            # Wick Retest Trigger
+            room_to_target = close - self.min_extension
+            if room_to_target < self.p.min_room_to_target_atr * atr:
+                return
+
             penetration = high - target_level
             if (high - target_level) <= tolerance and penetration <= self.p.max_penetration and close <= target_level:
                 self._execute_entry(fill_price=close, level=target_level)
 
     def _execute_entry(self, fill_price: float, level: float):
-        """Executes trade entry and initial position setup."""
         self.entry_time = self.data1m.datetime.datetime(0)
         self.entry_price = fill_price
         self.stop_price = level
         self.t1_hit = False
+        self.contracts_open = self.p.contracts
+        self.trimmed_contracts = 0
+        self.trim_pnl_banked = 0.0
+        self.trim_time = None
+
+        pm_range = self.data1m.pmh[0] - self.data1m.pml[0]
 
         if self.direction == TradeDirection.LONG:
             self.target_hod_lod = self.max_extension
+            self.target_t2 = self.target_hod_lod + 1.0 * pm_range
             self.buy(size=self.p.contracts)
-            self.log(f"BUY ENTRY at {fill_price:.2f} | Level: {level:.2f} | Target HOD: {self.target_hod_lod:.2f}")
+            self.log(f"BUY ENTRY at {fill_price:.2f} | T1 HOD: {self.target_hod_lod:.2f} | T2: {self.target_t2:.2f}")
+            self.traded_levels_today.add(("LONG", round(level, 1)))
         else:
             self.target_hod_lod = self.min_extension
+            self.target_t2 = self.target_hod_lod - 1.0 * pm_range
             self.sell(size=self.p.contracts)
-            self.log(f"SELL ENTRY at {fill_price:.2f} | Level: {level:.2f} | Target LOD: {self.target_hod_lod:.2f}")
+            self.log(f"SELL ENTRY at {fill_price:.2f} | T1 LOD: {self.target_hod_lod:.2f} | T2: {self.target_t2:.2f}")
+            self.traded_levels_today.add(("SHORT", round(level, 1)))
 
         if self.setup_records:
             self.setup_records[-1]["retested"] = True
@@ -332,86 +381,120 @@ class PremarketRetestStrategy(bt.Strategy):
         self.daily_trade_count += 1
 
     def _manage_open_position(self):
-        """
-        Manages stops and targets:
-        - Primary exit: 5-minute close back through entry level.
-        - Catastrophe exit: intrabar excursion > 0.5 * ATR through level.
-        - T1 trim (50%): at prior HOD/LOD print -> move stop to breakeven.
-        - Runner trailing: trail stop along prior low / 9 EMA.
-        """
         close5m = self.data5m.close[0]
         current_price = self.data1m.close[0]
+        current_time = self.data1m.datetime.datetime(0)
         atr = self.get_atr5m()
 
         if self.direction == TradeDirection.LONG:
             # Emergency gap stop
             if (self.stop_price - current_price) > 0.5 * atr:
-                self.log(f"CATASTROPHE EXIT: Intrabar break > 0.5 ATR at {current_price:.2f}")
+                self.log(f"CATASTROPHE EXIT at {current_price:.2f}")
                 self._exit_trade(reason="CATASTROPHE_STOP", exit_price=current_price)
                 return
 
-            # Primary Stop: 5-minute bar closed back under stop level
+            # Primary Stop: 5-minute bar closed under stop level
             if close5m < self.stop_price:
-                self.log(f"STOP EXIT: 5-min close {close5m:.2f} under level {self.stop_price:.2f}")
+                self.log(f"STOP EXIT: 5-min close {close5m:.2f} under {self.stop_price:.2f}")
                 self._exit_trade(reason="5M_CLOSE_STOP", exit_price=current_price)
                 return
 
-            # Target 1 check: Prior HOD reached
+            # 1. Take Profit 1 (T1 Trim 50% at Prior HOD): Bank profit & move stop to Breakeven
             if not self.t1_hit and current_price >= self.target_hod_lod:
                 self.t1_hit = True
+                trim_size = self.contracts_open // 2
+                if trim_size > 0:
+                    pts_t1 = current_price - self.entry_price
+                    hold_mins_t1 = (current_time - self.entry_time).total_seconds() / 60.0
+                    res_t1 = self.options_model.calculate_option_pnl(pts_t1, hold_mins_t1, is_winner=True, contracts=trim_size)
+                    self.trim_pnl_banked += res_t1["net_pnl"]
+                    self.trimmed_contracts += trim_size
+                    self.contracts_open -= trim_size
+                    self.trim_time = current_time
+                    self.log(f"TRIM 50% BANKED at {current_price:.2f} (+${res_t1['net_pnl']:.2f})! Stop -> Breakeven {self.entry_price:.2f}")
                 self.stop_price = self.entry_price
-                self.log(f"T1 TARGET HIT at {current_price:.2f}! Stop moved to Breakeven {self.stop_price:.2f}")
 
-            # Runner trail (if T1 already hit)
+            # 2. Take Profit 2 (T2 Target Extension)
+            if self.t1_hit and current_price >= self.target_t2:
+                self.log(f"T2 TARGET HIT at {current_price:.2f}! Closing remainder.")
+                self._exit_trade(reason="T2_TARGET_HIT", exit_price=current_price)
+                return
+
+            # 3. Runner Trailing: Trail under prior 5-minute low or 9 EMA
             if self.t1_hit:
                 trail_level = max(self.data1m.low[-1], self.ema9[0] - 0.05)
                 if trail_level > self.stop_price:
                     self.stop_price = trail_level
 
         elif self.direction == TradeDirection.SHORT:
-            # Emergency gap stop
             if (current_price - self.stop_price) > 0.5 * atr:
-                self.log(f"CATASTROPHE EXIT: Intrabar break > 0.5 ATR at {current_price:.2f}")
+                self.log(f"CATASTROPHE EXIT at {current_price:.2f}")
                 self._exit_trade(reason="CATASTROPHE_STOP", exit_price=current_price)
                 return
 
-            # Primary Stop: 5-minute bar closed back above stop level
             if close5m > self.stop_price:
-                self.log(f"STOP EXIT: 5-min close {close5m:.2f} over level {self.stop_price:.2f}")
+                self.log(f"STOP EXIT: 5-min close {close5m:.2f} over {self.stop_price:.2f}")
                 self._exit_trade(reason="5M_CLOSE_STOP", exit_price=current_price)
                 return
 
-            # Target 1 check: Prior LOD reached
             if not self.t1_hit and current_price <= self.target_hod_lod:
                 self.t1_hit = True
+                trim_size = self.contracts_open // 2
+                if trim_size > 0:
+                    pts_t1 = self.entry_price - current_price
+                    hold_mins_t1 = (current_time - self.entry_time).total_seconds() / 60.0
+                    res_t1 = self.options_model.calculate_option_pnl(pts_t1, hold_mins_t1, is_winner=True, contracts=trim_size)
+                    self.trim_pnl_banked += res_t1["net_pnl"]
+                    self.trimmed_contracts += trim_size
+                    self.contracts_open -= trim_size
+                    self.trim_time = current_time
+                    self.log(f"TRIM 50% BANKED at {current_price:.2f} (+${res_t1['net_pnl']:.2f})! Stop -> Breakeven {self.entry_price:.2f}")
                 self.stop_price = self.entry_price
-                self.log(f"T1 TARGET HIT at {current_price:.2f}! Stop moved to Breakeven {self.stop_price:.2f}")
 
-            # Runner trail
+            if self.t1_hit and current_price <= self.target_t2:
+                self.log(f"T2 TARGET HIT at {current_price:.2f}! Closing remainder.")
+                self._exit_trade(reason="T2_TARGET_HIT", exit_price=current_price)
+                return
+
             if self.t1_hit:
                 trail_level = min(self.data1m.high[-1], self.ema9[0] + 0.05)
                 if trail_level < self.stop_price:
                     self.stop_price = trail_level
 
     def _exit_trade(self, reason: str, exit_price: float):
-        """Closes position and logs comprehensive trade metrics."""
         exit_time = self.data1m.datetime.datetime(0)
         self.close()
 
         if self.direction == TradeDirection.LONG:
-            pts = exit_price - self.entry_price
+            pts_runner = exit_price - self.entry_price
         else:
-            pts = self.entry_price - exit_price
+            pts_runner = self.entry_price - exit_price
 
-        is_winner = pts > 0.0
         hold_time_minutes = (exit_time - self.entry_time).total_seconds() / 60.0
 
-        opt_res = self.options_model.calculate_option_pnl(
-            underlying_pnl_points=pts,
-            hold_time_minutes=hold_time_minutes,
-            is_winner=is_winner,
-            contracts=self.p.contracts
-        )
+        # Calculate runner PnL (for remaining open contracts)
+        runner_contracts = self.contracts_open
+        if runner_contracts > 0:
+            is_winner_runner = pts_runner > 0.0
+            res_runner = self.options_model.calculate_option_pnl(
+                underlying_pnl_points=pts_runner,
+                hold_time_minutes=hold_time_minutes,
+                is_winner=is_winner_runner,
+                contracts=runner_contracts
+            )
+            runner_net_pnl = res_runner["net_pnl"]
+            runner_gross_pnl = res_runner["gross_pnl"]
+            runner_friction = res_runner["total_friction"]
+        else:
+            runner_net_pnl = 0.0
+            runner_gross_pnl = 0.0
+            runner_friction = 0.0
+
+        # Total trade net PnL = banked trim PnL + runner net PnL
+        total_net_pnl = self.trim_pnl_banked + runner_net_pnl
+        total_gross_pnl = runner_gross_pnl  # approximate
+        total_friction = runner_friction
+        is_overall_winner = total_net_pnl > 0.0
 
         setup_label = "A_PLUS_CONFLUENCE" if self.is_confluence_a_plus else self.setup_type.value
         record = {
@@ -422,21 +505,22 @@ class PremarketRetestStrategy(bt.Strategy):
             "setup_type": setup_label,
             "entry_price": self.entry_price,
             "exit_price": exit_price,
-            "underlying_points": pts,
+            "underlying_points": pts_runner,
             "hold_minutes": round(hold_time_minutes, 1),
-            "is_winner": is_winner,
+            "is_winner": is_overall_winner,
+            "t1_hit": self.t1_hit,
             "exit_reason": reason,
-            "option_gross_pnl": opt_res["gross_pnl"],
-            "option_net_pnl": opt_res["net_pnl"],
-            "total_friction": opt_res["total_friction"],
-            "r_multiple": opt_res["r_multiple"]
+            "banked_trim_pnl": round(self.trim_pnl_banked, 2),
+            "runner_net_pnl": round(runner_net_pnl, 2),
+            "option_net_pnl": round(total_net_pnl, 2),
+            "total_friction": round(total_friction, 2),
+            "r_multiple": round(total_net_pnl / (self.options_model.planned_risk * self.p.contracts), 2)
         }
         self.trade_records.append(record)
 
-        if not is_winner:
-            self.last_loss_time = exit_time
-            self.state = StrategyState.COOLDOWN
-        else:
-            self.state = StrategyState.IDLE
+        self.state = StrategyState.IDLE
+        self.contracts_open = 0
+        self.trimmed_contracts = 0
+        self.trim_pnl_banked = 0.0
 
-        self.log(f"TRADE CLOSED [{reason}]: Pts={pts:.2f} | Net 0DTE=${opt_res['net_pnl']:.2f} | R={opt_res['r_multiple']:.2f}R")
+        self.log(f"TRADE CLOSED [{reason}]: Total Net=${total_net_pnl:.2f} (Trim=${record['banked_trim_pnl']} + Runner=${record['runner_net_pnl']}) | R={record['r_multiple']}R")

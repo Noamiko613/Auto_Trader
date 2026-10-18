@@ -4,27 +4,24 @@ import pandas as pd
 import backtrader as bt
 from src.data_feed.intraday_feed import load_intraday_data, PremarketDataFeed
 from src.strategy.premarket_retest import PremarketRetestStrategy
-from src.execution.options_model import FrictionScenario
 
 
 def run_backtest(
     symbol: str = "SPY",
-    days: int = 30,
-    friction: str = "mid",
+    days: int = 28,
+    contract_mode: str = "itm",
     enable_type_b: bool = True,
     csv_out: str = "trade_log.csv"
 ):
     print(f"\n=======================================================")
-    print(f"PREMARKET RETEST STRATEGY BACKTEST")
-    print(f"Instrument: {symbol} | Days: {days} | Friction: {friction.upper()} | Type B: {enable_type_b}")
+    print(f"PREMARKET RETEST STRATEGY OPTIMIZED BACKTEST")
+    print(f"Instrument: {symbol} | Days: {days} | Contract: {contract_mode.upper()} | Type B: {enable_type_b}")
     print(f"=======================================================\n")
 
-    # 1. Load intraday data
     print(f"[*] Fetching and processing 1-min intraday data with premarket levels...")
     df = load_intraday_data(symbol=symbol, days=days)
     print(f"[+] Loaded {len(df)} 1-minute bars across {df.index.normalize().nunique()} trading days.\n")
 
-    # 2. Setup Cerebro
     cerebro = bt.Cerebro()
     cerebro.broker.setcash(25000.0)
 
@@ -32,18 +29,11 @@ def run_backtest(
     cerebro.adddata(data0)
     cerebro.resampledata(data0, timeframe=bt.TimeFrame.Minutes, compression=5, name=f"{symbol}_5m")
 
-    # Map friction scenario
-    fric_enum = {
-        "frictionless": FrictionScenario.FRICTIONLESS,
-        "low": FrictionScenario.LOW,
-        "mid": FrictionScenario.MID,
-        "high": FrictionScenario.HIGH
-    }.get(friction.lower(), FrictionScenario.MID)
-
     cerebro.addstrategy(
         PremarketRetestStrategy,
         enable_type_b=enable_type_b,
-        friction_scenario=fric_enum,
+        contract_mode=contract_mode.lower(),
+        contracts=2,  # 2 contracts: enables 1 trim at T1 + 1 runner
         print_log=False
     )
 
@@ -52,7 +42,6 @@ def run_backtest(
     strat = strats[0]
     print("[+] Backtest completed!\n")
 
-    # 3. Analyze Results
     trades = strat.trade_records
     setups = strat.setup_records
 
@@ -87,9 +76,10 @@ def run_backtest(
     loss_count = len(losers)
     win_rate = (win_count / total_trades) * 100.0
 
-    gross_pnl = trade_df["option_gross_pnl"].sum()
-    total_friction = trade_df["total_friction"].sum()
     net_pnl = trade_df["option_net_pnl"].sum()
+    banked_trim_total = trade_df["banked_trim_pnl"].sum()
+    runner_total = trade_df["runner_net_pnl"].sum()
+    t1_hit_count = trade_df["t1_hit"].sum()
 
     avg_win = winners["option_net_pnl"].mean() if win_count > 0 else 0.0
     avg_loss = abs(losers["option_net_pnl"].mean()) if loss_count > 0 else 0.0
@@ -102,21 +92,21 @@ def run_backtest(
     expectancy_per_trade = net_pnl / total_trades if total_trades > 0 else 0.0
 
     print("-------------------------------------------------------")
-    print("OVERALL PERFORMANCE SUMMARY (0DTE OPTIONS)")
+    print(f"OVERALL PERFORMANCE SUMMARY ({contract_mode.upper()})")
     print("-------------------------------------------------------")
     print(f"Total Trades Taken:            {total_trades}")
     print(f"Win Rate:                      {win_rate:.1f}% ({win_count} W / {loss_count} L)")
+    print(f"T1 Target (HOD/LOD) Hit Rate:  {t1_hit_count}/{total_trades} ({t1_hit_count/total_trades*100:.1f}%)")
     print(f"Realized Payoff Ratio (R):     {realized_r:.2f} : 1")
     print(f"Average Win:                   ${avg_win:.2f}")
     print(f"Average Loss:                  ${avg_loss:.2f}")
     print(f"Profit Factor:                 {profit_factor:.2f}")
-    print(f"Gross 0DTE Option PnL:         ${gross_pnl:.2f}")
-    print(f"Total Friction (Spread/Theta): ${total_friction:.2f}")
-    print(f"Net 0DTE Option PnL:           ${net_pnl:.2f}")
+    print(f"Banked Trim Profit (T1):       ${banked_trim_total:.2f}")
+    print(f"Runner Profit (T2/Trail):      ${runner_total:.2f}")
+    print(f"Net Total Strategy PnL:        ${net_pnl:.2f}")
     print(f"Expectancy Per Trade:          ${expectancy_per_trade:.2f}")
     print()
 
-    # 4. Setup Hierarchy Breakdown: A+ Confluence vs Type A vs Type B
     print("-------------------------------------------------------")
     print("SETUP HIERARCHY BREAKDOWN (A+ vs Type A vs Type B)")
     print("-------------------------------------------------------")
@@ -134,10 +124,10 @@ def run_backtest(
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Premarket Retest Strategy Backtest")
+    parser = argparse.ArgumentParser(description="Premarket Retest Strategy Optimized Backtest")
     parser.add_argument("--symbol", type=str, default="SPY", help="Ticker symbol (default: SPY)")
-    parser.add_argument("--days", type=int, default=30, help="Days of 1m intraday history (default: 30)")
-    parser.add_argument("--friction", type=str, default="mid", choices=["frictionless", "low", "mid", "high"])
+    parser.add_argument("--days", type=int, default=28, help="Days of 1m intraday history (default: 28)")
+    parser.add_argument("--contract-mode", type=str, default="itm", choices=["0dte", "1dte", "itm", "stock"], help="Contract type")
     parser.add_argument("--disable-type-b", action="store_true", help="Disable Type B (VWAP retest)")
     parser.add_argument("--csv", type=str, default="trade_log.csv", help="CSV export filename")
 
@@ -145,7 +135,7 @@ if __name__ == "__main__":
     run_backtest(
         symbol=args.symbol,
         days=args.days,
-        friction=args.friction,
+        contract_mode=args.contract_mode,
         enable_type_b=not args.disable_type_b,
         csv_out=args.csv
     )
