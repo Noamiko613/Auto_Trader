@@ -6,7 +6,9 @@ from src.data_feed import (
     load_intraday_data,
     PremarketDataFeed,
     is_alpaca_configured,
-    fetch_alpaca_stock_bars
+    fetch_alpaca_stock_bars,
+    is_databento_configured,
+    fetch_databento_stock_bars
 )
 from src.strategy.premarket_retest import PremarketRetestStrategy
 
@@ -16,6 +18,7 @@ def run_backtest(
     days: int = 28,
     contract_mode: str = "itm",
     data_source: str = "auto",
+    dataset: str = "DBEQ.BASIC",
     enable_type_b: bool = True,
     require_confluence_a: bool = False,
     csv_out: str = "trade_log.csv"
@@ -25,8 +28,19 @@ def run_backtest(
     print(f"Instrument: {symbol} | Days: {days} | Contract: {contract_mode.upper()} | Type B: {enable_type_b} | Require Confluence: {require_confluence_a}")
     print(f"=======================================================\n")
 
-    # Select data source: Alpaca if configured or requested
-    if data_source == "alpaca" or (data_source == "auto" and is_alpaca_configured()):
+    # Select data source: Databento, Alpaca, or yfinance fallback
+    if data_source == "databento" or (data_source == "auto" and is_databento_configured()):
+        print(f"[*] Data Source: DATABENTO API (dataset: {dataset})")
+        try:
+            df = fetch_databento_stock_bars(symbol=symbol, days=days, dataset=dataset)
+        except Exception as e:
+            print(f"[!] Databento fetch notice: {e}")
+            print("[*] Falling back to Alpaca / local cache...")
+            if is_alpaca_configured():
+                df = fetch_alpaca_stock_bars(symbol=symbol, days=days)
+            else:
+                df = load_intraday_data(symbol=symbol, days=days)
+    elif data_source == "alpaca" or (data_source == "auto" and is_alpaca_configured()):
         print(f"[*] Data Source: ALPACA API (credentials detected in .env)")
         try:
             df = fetch_alpaca_stock_bars(symbol=symbol, days=days)
@@ -147,7 +161,8 @@ if __name__ == "__main__":
     parser.add_argument("--symbol", type=str, default="SPY", help="Ticker symbol (default: SPY)")
     parser.add_argument("--days", type=int, default=28, help="Days of 1m intraday history (default: 28)")
     parser.add_argument("--contract-mode", type=str, default="itm", choices=["0dte", "1dte", "itm", "stock"], help="Contract type")
-    parser.add_argument("--data-source", type=str, default="auto", choices=["auto", "alpaca", "yfinance"], help="Market data source")
+    parser.add_argument("--data-source", type=str, default="auto", choices=["auto", "databento", "alpaca", "yfinance"], help="Market data source")
+    parser.add_argument("--dataset", type=str, default="DBEQ.BASIC", help="Databento dataset (default: DBEQ.BASIC, or EQUS.SIP, XNAS.ITCH)")
     parser.add_argument("--disable-type-b", action="store_true", help="Disable Type B (VWAP retest)")
     parser.add_argument("--require-confluence-a", action="store_true", help="Only take Type A if VWAP aligns (A+ Confluence)")
     parser.add_argument("--csv", type=str, default="trade_log.csv", help="CSV export filename")
@@ -158,6 +173,7 @@ if __name__ == "__main__":
         days=args.days,
         contract_mode=args.contract_mode,
         data_source=args.data_source,
+        dataset=args.dataset,
         enable_type_b=not args.disable_type_b,
         require_confluence_a=args.require_confluence_a,
         csv_out=args.csv

@@ -7,7 +7,9 @@ from src.data_feed import (
     load_intraday_data,
     PremarketDataFeed,
     is_alpaca_configured,
-    fetch_alpaca_stock_bars
+    fetch_alpaca_stock_bars,
+    is_databento_configured,
+    fetch_databento_stock_bars
 )
 from src.strategy.premarket_retest import PremarketRetestStrategy
 from src.reporting.dashboard_generator import generate_dashboard_html
@@ -20,12 +22,22 @@ def run_single_backtest(
     enable_type_b: bool,
     require_confluence_a: bool = False,
     data_source: str = "auto",
+    dataset: str = "DBEQ.BASIC",
     starting_balance: float = 25000.0
 ) -> dict:
     """Executes a single backtest run and returns structured results."""
     print(f"[*] Running: Symbol={symbol} | Mode={contract_mode.upper()} | TypeB={enable_type_b} | RequireConfluence={require_confluence_a}...")
     
-    if data_source == "alpaca" or (data_source == "auto" and is_alpaca_configured()):
+    if data_source == "databento" or (data_source == "auto" and is_databento_configured()):
+        try:
+            df = fetch_databento_stock_bars(symbol=symbol, days=days, dataset=dataset)
+        except Exception as e:
+            print(f"[!] Databento fetch notice: {e}")
+            if is_alpaca_configured():
+                df = fetch_alpaca_stock_bars(symbol=symbol, days=days)
+            else:
+                df = load_intraday_data(symbol=symbol, days=days)
+    elif data_source == "alpaca" or (data_source == "auto" and is_alpaca_configured()):
         try:
             df = fetch_alpaca_stock_bars(symbol=symbol, days=days)
         except Exception as e:
@@ -121,6 +133,7 @@ def run_pipeline(
     modes: list = None,
     days: int = 28,
     data_source: str = "auto",
+    dataset: str = "DBEQ.BASIC",
     require_confluence_a: bool = True,
     starting_balance: float = 25000.0,
     output_dir: str = "reports"
@@ -153,6 +166,7 @@ def run_pipeline(
                     enable_type_b=enable_type_b,
                     require_confluence_a=require_confluence_a,
                     data_source=data_source,
+                    dataset=dataset,
                     starting_balance=starting_balance
                 )
 
@@ -237,7 +251,8 @@ if __name__ == "__main__":
     parser.add_argument("--symbols", nargs="+", default=["QQQ", "SPY", "NVDA", "AAPL", "TSLA", "AMD"], help="Symbols to test")
     parser.add_argument("--modes", nargs="+", default=["itm"], help="Contract modes (itm, 1dte, stock)")
     parser.add_argument("--days", type=int, default=28, help="Days of history")
-    parser.add_argument("--data-source", type=str, default="auto", choices=["auto", "alpaca", "yfinance"], help="Market data source")
+    parser.add_argument("--data-source", type=str, default="auto", choices=["auto", "databento", "alpaca", "yfinance"], help="Market data source")
+    parser.add_argument("--dataset", type=str, default="DBEQ.BASIC", help="Databento dataset (DBEQ.BASIC, EQUS.SIP, XNAS.ITCH)")
     parser.add_argument("--require-confluence-a", action="store_true", default=True, help="Only take Type A if VWAP aligns (A+ Confluence)")
     parser.add_argument("--allow-standalone-a", dest="require_confluence_a", action="store_false", help="Allow standalone Type A without VWAP")
     parser.add_argument("--balance", type=float, default=25000.0, help="Starting balance")
@@ -248,6 +263,7 @@ if __name__ == "__main__":
         modes=args.modes,
         days=args.days,
         data_source=args.data_source,
+        dataset=args.dataset,
         require_confluence_a=args.require_confluence_a,
         starting_balance=args.balance
     )
