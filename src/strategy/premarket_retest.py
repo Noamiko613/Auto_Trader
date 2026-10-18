@@ -37,6 +37,8 @@ class PremarketRetestStrategy(bt.Strategy):
         ('eod_flatten_time', datetime.time(15, 30)),
         ('contracts', 2),                # 2 contracts: enables 1 contract trim at T1 + 1 contract runner
         ('contract_mode', 'itm'),        # Choices: '0dte', '1dte', 'itm', 'stock'
+        ('direction_filter', 'both'),     # Choices: 'both', 'long_only', 'short_only'
+        ('max_loss_per_trade', 0.0),      # Max $ loss per trade before force exit (0 = disabled)
         ('print_log', False),
     )
 
@@ -217,6 +219,10 @@ class PremarketRetestStrategy(bt.Strategy):
 
         # Long Confirmation
         if close5m > pmh + buffer:
+            # Direction filter: skip longs if short_only
+            if self.p.direction_filter == 'short_only':
+                return
+
             # Trend Filter: Price must be above VWAP and above 9 EMA
             if close5m < vwap_val or close5m < ema9_val:
                 return  # Skip counter-trend breakouts
@@ -262,6 +268,10 @@ class PremarketRetestStrategy(bt.Strategy):
 
         # Short Confirmation
         elif close5m < pml - buffer:
+            # Direction filter: skip shorts if long_only
+            if self.p.direction_filter == 'long_only':
+                return
+
             # Trend Filter: Price must be below VWAP and below 9 EMA
             if close5m > vwap_val or close5m > ema9_val:
                 return
@@ -398,7 +408,20 @@ class PremarketRetestStrategy(bt.Strategy):
         atr = self.get_atr5m()
         hold_minutes = (current_time - self.entry_time).total_seconds() / 60.0
 
-        # 0. Max Hold Time Exit (theta protection for options)
+        # 0. Max Loss Per Trade Cap (risk management)
+        if self.p.max_loss_per_trade > 0:
+            if self.direction == TradeDirection.LONG:
+                unrealized_pts = current_price - self.entry_price
+            else:
+                unrealized_pts = self.entry_price - current_price
+            # Rough option PnL estimate
+            unrealized_option = unrealized_pts * 100.0 * self.options_model.contract_delta * self.contracts_open
+            if unrealized_option <= -self.p.max_loss_per_trade:
+                self.log(f"MAX LOSS CAP EXIT (${self.p.max_loss_per_trade}) at {current_price:.2f}")
+                self._exit_trade(reason="MAX_LOSS_CAP", exit_price=current_price)
+                return
+
+        # 0b. Max Hold Time Exit (theta protection for options)
         if hold_minutes >= self.p.max_hold_minutes:
             self.log(f"MAX HOLD TIME EXIT ({self.p.max_hold_minutes}min) at {current_price:.2f}")
             self._exit_trade(reason="MAX_HOLD_TIME", exit_price=current_price)

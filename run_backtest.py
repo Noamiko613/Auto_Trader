@@ -21,11 +21,14 @@ def run_backtest(
     dataset: str = "DBEQ.BASIC",
     enable_type_b: bool = True,
     require_confluence_a: bool = False,
+    direction_filter: str = "both",
+    max_loss_per_trade: float = 0.0,
     csv_out: str = "trade_log.csv"
 ):
     print(f"\n=======================================================")
     print(f"PREMARKET RETEST STRATEGY OPTIMIZED BACKTEST")
-    print(f"Instrument: {symbol} | Days: {days} | Contract: {contract_mode.upper()} | Type B: {enable_type_b} | Require Confluence: {require_confluence_a}")
+    print(f"Instrument: {symbol} | Days: {days} | Contract: {contract_mode.upper()}")
+    print(f"Type B: {enable_type_b} | Confluence: {require_confluence_a} | Direction: {direction_filter} | MaxLoss: ${max_loss_per_trade:.2f}")
     print(f"=======================================================\n")
 
     # Select data source: Databento, Alpaca, or yfinance fallback
@@ -65,6 +68,8 @@ def run_backtest(
         PremarketRetestStrategy,
         enable_type_b=enable_type_b,
         require_confluence_for_type_a=require_confluence_a,
+        direction_filter=direction_filter,
+        max_loss_per_trade=max_loss_per_trade,
         contract_mode=contract_mode.lower(),
         contracts=2,  # 2 contracts: enables 1 trim at T1 + 1 runner
         print_log=False
@@ -165,6 +170,8 @@ if __name__ == "__main__":
     parser.add_argument("--dataset", type=str, default="DBEQ.BASIC", help="Databento dataset (default: DBEQ.BASIC, or EQUS.SIP, XNAS.ITCH)")
     parser.add_argument("--disable-type-b", action="store_true", help="Disable Type B (VWAP retest)")
     parser.add_argument("--require-confluence-a", action="store_true", help="Only take Type A if VWAP aligns (A+ Confluence)")
+    parser.add_argument("--direction", type=str, default="both", choices=["both", "long_only", "short_only"], help="Trade direction filter")
+    parser.add_argument("--max-loss", type=float, default=0.0, help="Max loss per trade in dollars (0 = disabled)")
     parser.add_argument("--csv", type=str, default="trade_log.csv", help="CSV export filename")
 
     args = parser.parse_args()
@@ -176,5 +183,7 @@ if __name__ == "__main__":
         dataset=args.dataset,
         enable_type_b=not args.disable_type_b,
         require_confluence_a=args.require_confluence_a,
+        direction_filter=args.direction,
+        max_loss_per_trade=args.max_loss,
         csv_out=args.csv
     )

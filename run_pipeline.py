@@ -15,18 +15,66 @@ from src.strategy.premarket_retest import PremarketRetestStrategy
 from src.reporting.dashboard_generator import generate_dashboard_html
 
 
+ASSET_PROFILES = {
+    "QQQ": {
+        "enable_type_b": False,
+        "require_confluence_a": False,
+        "direction_filter": "both",
+        "max_loss_per_trade": 0.0,
+        "description": "Star performer: Type A PM level retests in both directions"
+    },
+    "AMD": {
+        "enable_type_b": True,
+        "require_confluence_a": False,
+        "direction_filter": "both",
+        "max_loss_per_trade": 0.0,
+        "description": "Highest dollar PnL: Type A + Type B VWAP retests in both directions"
+    },
+    "AAPL": {
+        "enable_type_b": False,
+        "require_confluence_a": False,
+        "direction_filter": "long_only",
+        "max_loss_per_trade": 100.0,
+        "description": "Optimized: Type A longs-only with $100 loss cap (eliminates losing short chop)"
+    },
+    "SPY": {
+        "enable_type_b": True,
+        "require_confluence_a": True,
+        "direction_filter": "long_only",
+        "max_loss_per_trade": 0.0,
+        "description": "Optimized: A+ Confluence & Type B longs-only (80% win rate)"
+    },
+    "TSLA": {
+        "enable_type_b": False,
+        "require_confluence_a": False,
+        "direction_filter": "both",
+        "max_loss_per_trade": 150.0,
+        "description": "High beta: Type A breakout retests only with $150 loss cap"
+    },
+    "NVDA": {
+        "enable_type_b": False,
+        "require_confluence_a": True,
+        "direction_filter": "long_only",
+        "max_loss_per_trade": 80.0,
+        "description": "Filtered: Confluence longs with tight $80 loss cap"
+    }
+}
+
+
 def run_single_backtest(
     symbol: str,
     days: int,
     contract_mode: str,
-    enable_type_b: bool,
+    enable_type_b: bool = True,
     require_confluence_a: bool = False,
+    direction_filter: str = "both",
+    max_loss_per_trade: float = 0.0,
     data_source: str = "auto",
     dataset: str = "DBEQ.BASIC",
     starting_balance: float = 25000.0
 ) -> dict:
     """Executes a single backtest run and returns structured results."""
-    print(f"[*] Running: Symbol={symbol} | Mode={contract_mode.upper()} | TypeB={enable_type_b} | RequireConfluence={require_confluence_a}...")
+    print(f"[*] Running: Symbol={symbol} | Mode={contract_mode.upper()} | TypeB={enable_type_b} | Confluence={require_confluence_a} | Dir={direction_filter} | MaxLoss=${max_loss_per_trade}...")
     
     if data_source == "databento" or (data_source == "auto" and is_databento_configured()):
         try:
@@ -56,6 +104,8 @@ def run_single_backtest(
         PremarketRetestStrategy,
         enable_type_b=enable_type_b,
         require_confluence_for_type_a=require_confluence_a,
+        direction_filter=direction_filter,
+        max_loss_per_trade=max_loss_per_trade,
         contract_mode=contract_mode.lower(),
         contracts=2,
         print_log=False
@@ -131,14 +181,14 @@ def run_single_backtest(
 def run_pipeline(
     symbols: list = None,
     modes: list = None,
-    days: int = 28,
+    days: int = 60,
     data_source: str = "auto",
     dataset: str = "DBEQ.BASIC",
-    require_confluence_a: bool = True,
+    optimize_assets: bool = True,
     starting_balance: float = 25000.0,
     output_dir: str = "reports"
 ):
-    symbols = symbols or ["QQQ", "SPY", "NVDA", "AAPL", "TSLA", "AMD"]
+    symbols = symbols or ["QQQ", "AMD", "AAPL", "SPY"]
     modes = modes or ["itm"]
 
     os.makedirs(output_dir, exist_ok=True)
@@ -147,7 +197,8 @@ def run_pipeline(
 
     print("\n=======================================================")
     print("STARTING PREMARKET RETEST AUTOMATED PIPELINE")
-    print(f"Symbols: {symbols} | Modes: {modes} | Days: {days} | Source: {data_source.upper()} | Confluence A: {require_confluence_a}")
+    print(f"Symbols: {symbols} | Modes: {modes} | Days: {days} | Source: {data_source.upper()}")
+    print(f"Asset-Specific Optimization: {'ENABLED' if optimize_assets else 'DISABLED'}")
     print(f"Starting Capital: ${starting_balance:,.2f}")
     print("=======================================================\n")
 
@@ -156,7 +207,11 @@ def run_pipeline(
 
     for sym in symbols:
         for mode in modes:
-            enable_type_b = False if sym == "SPY" else True
+            profile = ASSET_PROFILES.get(sym, {}) if optimize_assets else {}
+            enable_type_b = profile.get("enable_type_b", True)
+            require_confluence = profile.get("require_confluence_a", False)
+            direction_filter = profile.get("direction_filter", "both")
+            max_loss = profile.get("max_loss_per_trade", 0.0)
             
             try:
                 run_res = run_single_backtest(
@@ -164,7 +219,9 @@ def run_pipeline(
                     days=days,
                     contract_mode=mode,
                     enable_type_b=enable_type_b,
-                    require_confluence_a=require_confluence_a,
+                    require_confluence_a=require_confluence,
+                    direction_filter=direction_filter,
+                    max_loss_per_trade=max_loss,
                     data_source=data_source,
                     dataset=dataset,
                     starting_balance=starting_balance
@@ -248,22 +305,24 @@ def run_pipeline(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Premarket Retest Multi-Asset Pipeline")
-    parser.add_argument("--symbols", nargs="+", default=["QQQ", "SPY", "NVDA", "AAPL", "TSLA", "AMD"], help="Symbols to test")
+    parser.add_argument("--symbols", nargs="+", default=["QQQ", "AMD", "AAPL", "SPY"], help="Symbols to test")
+    parser.add_argument("--all-symbols", action="store_true", help="Include all 6 symbols (QQQ, AMD, AAPL, SPY, TSLA, NVDA)")
     parser.add_argument("--modes", nargs="+", default=["itm"], help="Contract modes (itm, 1dte, stock)")
-    parser.add_argument("--days", type=int, default=28, help="Days of history")
+    parser.add_argument("--days", type=int, default=60, help="Days of history")
     parser.add_argument("--data-source", type=str, default="auto", choices=["auto", "databento", "alpaca", "yfinance"], help="Market data source")
     parser.add_argument("--dataset", type=str, default="DBEQ.BASIC", help="Databento dataset (DBEQ.BASIC, EQUS.SIP, XNAS.ITCH)")
-    parser.add_argument("--require-confluence-a", action="store_true", default=True, help="Only take Type A if VWAP aligns (A+ Confluence)")
-    parser.add_argument("--allow-standalone-a", dest="require_confluence_a", action="store_false", help="Allow standalone Type A without VWAP")
+    parser.add_argument("--no-optimize", dest="optimize_assets", action="store_false", default=True, help="Disable empirical asset-specific profiles")
     parser.add_argument("--balance", type=float, default=25000.0, help="Starting balance")
 
     args = parser.parse_args()
+    symbols_to_run = ["QQQ", "AMD", "AAPL", "SPY", "TSLA", "NVDA"] if args.all_symbols else args.symbols
+
     run_pipeline(
-        symbols=args.symbols,
+        symbols=symbols_to_run,
         modes=args.modes,
         days=args.days,
         data_source=args.data_source,
         dataset=args.dataset,
-        require_confluence_a=args.require_confluence_a,
+        optimize_assets=args.optimize_assets,
         starting_balance=args.balance
     )
