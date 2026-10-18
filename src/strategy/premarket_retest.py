@@ -29,6 +29,9 @@ class PremarketRetestStrategy(bt.Strategy):
         ('max_extension_atr', 1.2),      # Setup voids if price extends > 1.2 * ATR without retest
         ('expiry_bars', 15),             # Setup voids if 15 bars pass without retest
         ('min_room_to_target_atr', 0.5), # Min distance to HOD required before entry (0.5 * ATR)
+        ('initial_stop_atr', 0.30),      # Initial stop distance: entry ± 0.30 * daily ATR
+        ('max_hold_minutes', 30),        # Max hold time before forced exit (theta protection)
+        ('require_confluence_for_type_a', False), # If True, only take Type A if VWAP aligns (A+ Confluence)
         ('entry_window_start', datetime.time(9, 35)),
         ('entry_window_end', datetime.time(11, 0)),
         ('eod_flatten_time', datetime.time(15, 30)),
@@ -240,11 +243,13 @@ class PremarketRetestStrategy(bt.Strategy):
                 self.setup_type = SetupType.TYPE_B
                 self.retest_level = vwap_val
                 self.state = StrategyState.ARMED_B
-            else:
+            elif not self.p.require_confluence_for_type_a:
                 self.is_confluence_a_plus = False
                 self.setup_type = SetupType.TYPE_A
                 self.retest_level = pmh
                 self.state = StrategyState.ARMED_A
+            else:
+                return  # Skip standalone Type A without confluence
 
             self.setup_records.append({
                 "time": self.armed_time,
@@ -282,11 +287,13 @@ class PremarketRetestStrategy(bt.Strategy):
                 self.setup_type = SetupType.TYPE_B
                 self.retest_level = vwap_val
                 self.state = StrategyState.ARMED_B
-            else:
+            elif not self.p.require_confluence_for_type_a:
                 self.is_confluence_a_plus = False
                 self.setup_type = SetupType.TYPE_A
                 self.retest_level = pml
                 self.state = StrategyState.ARMED_A
+            else:
+                return  # Skip standalone Type A without confluence
 
             self.setup_records.append({
                 "time": self.armed_time,
@@ -352,7 +359,6 @@ class PremarketRetestStrategy(bt.Strategy):
     def _execute_entry(self, fill_price: float, level: float):
         self.entry_time = self.data1m.datetime.datetime(0)
         self.entry_price = fill_price
-        self.stop_price = level
         self.t1_hit = False
         self.contracts_open = self.p.contracts
         self.trimmed_contracts = 0
@@ -360,18 +366,23 @@ class PremarketRetestStrategy(bt.Strategy):
         self.trim_time = None
 
         pm_range = self.data1m.pmh[0] - self.data1m.pml[0]
+        daily_atr = self.data1m.daily_atr[0] if hasattr(self.data1m, 'daily_atr') else pm_range
+        stop_distance = max(0.15, self.p.initial_stop_atr * daily_atr)
 
         if self.direction == TradeDirection.LONG:
+            # Stop below retest level or entry - stop_distance, whichever is tighter
+            self.stop_price = max(level - 0.05, fill_price - stop_distance)
             self.target_hod_lod = self.max_extension
-            self.target_t2 = self.target_hod_lod + 1.0 * pm_range
+            self.target_t2 = self.target_hod_lod + 0.5 * pm_range
             self.buy(size=self.p.contracts)
-            self.log(f"BUY ENTRY at {fill_price:.2f} | T1 HOD: {self.target_hod_lod:.2f} | T2: {self.target_t2:.2f}")
+            self.log(f"BUY ENTRY at {fill_price:.2f} | Stop: {self.stop_price:.2f} | T1 HOD: {self.target_hod_lod:.2f} | T2: {self.target_t2:.2f}")
             self.traded_levels_today.add(("LONG", round(level, 1)))
         else:
+            self.stop_price = min(level + 0.05, fill_price + stop_distance)
             self.target_hod_lod = self.min_extension
-            self.target_t2 = self.target_hod_lod - 1.0 * pm_range
+            self.target_t2 = self.target_hod_lod - 0.5 * pm_range
             self.sell(size=self.p.contracts)
-            self.log(f"SELL ENTRY at {fill_price:.2f} | T1 LOD: {self.target_hod_lod:.2f} | T2: {self.target_t2:.2f}")
+            self.log(f"SELL ENTRY at {fill_price:.2f} | Stop: {self.stop_price:.2f} | T1 LOD: {self.target_hod_lod:.2f} | T2: {self.target_t2:.2f}")
             self.traded_levels_today.add(("SHORT", round(level, 1)))
 
         if self.setup_records:
@@ -385,19 +396,33 @@ class PremarketRetestStrategy(bt.Strategy):
         current_price = self.data1m.close[0]
         current_time = self.data1m.datetime.datetime(0)
         atr = self.get_atr5m()
+        hold_minutes = (current_time - self.entry_time).total_seconds() / 60.0
+
+        # 0. Max Hold Time Exit (theta protection for options)
+        if hold_minutes >= self.p.max_hold_minutes:
+            self.log(f"MAX HOLD TIME EXIT ({self.p.max_hold_minutes}min) at {current_price:.2f}")
+            self._exit_trade(reason="MAX_HOLD_TIME", exit_price=current_price)
+            return
 
         if self.direction == TradeDirection.LONG:
-            # Emergency gap stop
-            if (self.stop_price - current_price) > 0.5 * atr:
+            # Emergency gap stop: price drops more than 1.5x ATR below entry
+            if (self.entry_price - current_price) > 1.5 * atr:
                 self.log(f"CATASTROPHE EXIT at {current_price:.2f}")
                 self._exit_trade(reason="CATASTROPHE_STOP", exit_price=current_price)
                 return
 
-            # Primary Stop: 5-minute bar closed under stop level
-            if close5m < self.stop_price:
-                self.log(f"STOP EXIT: 5-min close {close5m:.2f} under {self.stop_price:.2f}")
-                self._exit_trade(reason="5M_CLOSE_STOP", exit_price=current_price)
-                return
+            # Pre-T1: Use 5-min bar confirmation for stop (filter noise)
+            # Post-T1 (runner): Use 1-min close for tighter trailing
+            if not self.t1_hit:
+                if close5m < self.stop_price:
+                    self.log(f"STOP EXIT: 5-min close {close5m:.2f} under stop {self.stop_price:.2f}")
+                    self._exit_trade(reason="5M_CLOSE_STOP", exit_price=current_price)
+                    return
+            else:
+                if current_price < self.stop_price:
+                    self.log(f"RUNNER STOP: price {current_price:.2f} under trail {self.stop_price:.2f}")
+                    self._exit_trade(reason="TRAIL_STOP", exit_price=current_price)
+                    return
 
             # 1. Take Profit 1 (T1 Trim 50% at Prior HOD): Bank profit & move stop to Breakeven
             if not self.t1_hit and current_price >= self.target_hod_lod:
@@ -405,14 +430,14 @@ class PremarketRetestStrategy(bt.Strategy):
                 trim_size = self.contracts_open // 2
                 if trim_size > 0:
                     pts_t1 = current_price - self.entry_price
-                    hold_mins_t1 = (current_time - self.entry_time).total_seconds() / 60.0
+                    hold_mins_t1 = hold_minutes
                     res_t1 = self.options_model.calculate_option_pnl(pts_t1, hold_mins_t1, is_winner=True, contracts=trim_size)
                     self.trim_pnl_banked += res_t1["net_pnl"]
                     self.trimmed_contracts += trim_size
                     self.contracts_open -= trim_size
                     self.trim_time = current_time
                     self.log(f"TRIM 50% BANKED at {current_price:.2f} (+${res_t1['net_pnl']:.2f})! Stop -> Breakeven {self.entry_price:.2f}")
-                self.stop_price = self.entry_price
+                self.stop_price = self.entry_price  # Move to breakeven
 
             # 2. Take Profit 2 (T2 Target Extension)
             if self.t1_hit and current_price >= self.target_t2:
@@ -420,29 +445,37 @@ class PremarketRetestStrategy(bt.Strategy):
                 self._exit_trade(reason="T2_TARGET_HIT", exit_price=current_price)
                 return
 
-            # 3. Runner Trailing: Trail under prior 5-minute low or 9 EMA
+            # 3. Runner Trailing: Trail under 5-min low, never below breakeven
             if self.t1_hit:
-                trail_level = max(self.data1m.low[-1], self.ema9[0] - 0.05)
+                trail_level = max(self.data5m.low[0] - 0.03, self.ema9[0] - 0.08)
+                # Never let trail go below breakeven after T1
+                trail_level = max(trail_level, self.entry_price)
                 if trail_level > self.stop_price:
                     self.stop_price = trail_level
 
         elif self.direction == TradeDirection.SHORT:
-            if (current_price - self.stop_price) > 0.5 * atr:
+            if (current_price - self.entry_price) > 1.5 * atr:
                 self.log(f"CATASTROPHE EXIT at {current_price:.2f}")
                 self._exit_trade(reason="CATASTROPHE_STOP", exit_price=current_price)
                 return
 
-            if close5m > self.stop_price:
-                self.log(f"STOP EXIT: 5-min close {close5m:.2f} over {self.stop_price:.2f}")
-                self._exit_trade(reason="5M_CLOSE_STOP", exit_price=current_price)
-                return
+            if not self.t1_hit:
+                if close5m > self.stop_price:
+                    self.log(f"STOP EXIT: 5-min close {close5m:.2f} over stop {self.stop_price:.2f}")
+                    self._exit_trade(reason="5M_CLOSE_STOP", exit_price=current_price)
+                    return
+            else:
+                if current_price > self.stop_price:
+                    self.log(f"RUNNER STOP: price {current_price:.2f} over trail {self.stop_price:.2f}")
+                    self._exit_trade(reason="TRAIL_STOP", exit_price=current_price)
+                    return
 
             if not self.t1_hit and current_price <= self.target_hod_lod:
                 self.t1_hit = True
                 trim_size = self.contracts_open // 2
                 if trim_size > 0:
                     pts_t1 = self.entry_price - current_price
-                    hold_mins_t1 = (current_time - self.entry_time).total_seconds() / 60.0
+                    hold_mins_t1 = hold_minutes
                     res_t1 = self.options_model.calculate_option_pnl(pts_t1, hold_mins_t1, is_winner=True, contracts=trim_size)
                     self.trim_pnl_banked += res_t1["net_pnl"]
                     self.trimmed_contracts += trim_size
@@ -457,7 +490,8 @@ class PremarketRetestStrategy(bt.Strategy):
                 return
 
             if self.t1_hit:
-                trail_level = min(self.data1m.high[-1], self.ema9[0] + 0.05)
+                trail_level = min(self.data5m.high[0] + 0.03, self.ema9[0] + 0.08)
+                trail_level = min(trail_level, self.entry_price)
                 if trail_level < self.stop_price:
                     self.stop_price = trail_level
 

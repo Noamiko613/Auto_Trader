@@ -17,11 +17,12 @@ def run_backtest(
     contract_mode: str = "itm",
     data_source: str = "auto",
     enable_type_b: bool = True,
+    require_confluence_a: bool = False,
     csv_out: str = "trade_log.csv"
 ):
     print(f"\n=======================================================")
     print(f"PREMARKET RETEST STRATEGY OPTIMIZED BACKTEST")
-    print(f"Instrument: {symbol} | Days: {days} | Contract: {contract_mode.upper()} | Type B: {enable_type_b}")
+    print(f"Instrument: {symbol} | Days: {days} | Contract: {contract_mode.upper()} | Type B: {enable_type_b} | Require Confluence: {require_confluence_a}")
     print(f"=======================================================\n")
 
     # Select data source: Alpaca if configured or requested
@@ -49,6 +50,7 @@ def run_backtest(
     cerebro.addstrategy(
         PremarketRetestStrategy,
         enable_type_b=enable_type_b,
+        require_confluence_for_type_a=require_confluence_a,
         contract_mode=contract_mode.lower(),
         contracts=2,  # 2 contracts: enables 1 trim at T1 + 1 runner
         print_log=False
@@ -147,6 +149,7 @@ if __name__ == "__main__":
     parser.add_argument("--contract-mode", type=str, default="itm", choices=["0dte", "1dte", "itm", "stock"], help="Contract type")
     parser.add_argument("--data-source", type=str, default="auto", choices=["auto", "alpaca", "yfinance"], help="Market data source")
     parser.add_argument("--disable-type-b", action="store_true", help="Disable Type B (VWAP retest)")
+    parser.add_argument("--require-confluence-a", action="store_true", help="Only take Type A if VWAP aligns (A+ Confluence)")
     parser.add_argument("--csv", type=str, default="trade_log.csv", help="CSV export filename")
 
     args = parser.parse_args()
@@ -156,5 +159,6 @@ if __name__ == "__main__":
         contract_mode=args.contract_mode,
         data_source=args.data_source,
         enable_type_b=not args.disable_type_b,
+        require_confluence_a=args.require_confluence_a,
         csv_out=args.csv
     )

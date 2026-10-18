@@ -78,6 +78,7 @@ def fetch_alpaca_stock_bars(
         stock_client, _ = get_alpaca_clients()
         from alpaca.data.requests import StockBarsRequest
         from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
+        from alpaca.data.enums import DataFeed
 
         now = datetime.datetime.now(datetime.timezone.utc)
         start_time = now - datetime.timedelta(days=days)
@@ -86,7 +87,8 @@ def fetch_alpaca_stock_bars(
             symbol_or_symbols=symbol,
             timeframe=TimeFrame(amount=1, unit=TimeFrameUnit.Minute),
             start=start_time,
-            end=now
+            end=now,
+            feed=DataFeed.IEX   # Free tier uses IEX feed (SIP requires paid subscription)
         )
 
         bars = stock_client.get_stock_bars(req)

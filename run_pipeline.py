@@ -18,11 +18,12 @@ def run_single_backtest(
     days: int,
     contract_mode: str,
     enable_type_b: bool,
+    require_confluence_a: bool = False,
     data_source: str = "auto",
     starting_balance: float = 25000.0
 ) -> dict:
     """Executes a single backtest run and returns structured results."""
-    print(f"[*] Running: Symbol={symbol} | Mode={contract_mode.upper()} | TypeB={enable_type_b}...")
+    print(f"[*] Running: Symbol={symbol} | Mode={contract_mode.upper()} | TypeB={enable_type_b} | RequireConfluence={require_confluence_a}...")
     
     if data_source == "alpaca" or (data_source == "auto" and is_alpaca_configured()):
         try:
@@ -42,6 +43,7 @@ def run_single_backtest(
     cerebro.addstrategy(
         PremarketRetestStrategy,
         enable_type_b=enable_type_b,
+        require_confluence_for_type_a=require_confluence_a,
         contract_mode=contract_mode.lower(),
         contracts=2,
         print_log=False
@@ -119,6 +121,7 @@ def run_pipeline(
     modes: list = None,
     days: int = 28,
     data_source: str = "auto",
+    require_confluence_a: bool = True,
     starting_balance: float = 25000.0,
     output_dir: str = "reports"
 ):
@@ -131,7 +134,7 @@ def run_pipeline(
 
     print("\n=======================================================")
     print("STARTING PREMARKET RETEST AUTOMATED PIPELINE")
-    print(f"Symbols: {symbols} | Modes: {modes} | Days: {days} | Source: {data_source.upper()}")
+    print(f"Symbols: {symbols} | Modes: {modes} | Days: {days} | Source: {data_source.upper()} | Confluence A: {require_confluence_a}")
     print(f"Starting Capital: ${starting_balance:,.2f}")
     print("=======================================================\n")
 
@@ -148,6 +151,7 @@ def run_pipeline(
                     days=days,
                     contract_mode=mode,
                     enable_type_b=enable_type_b,
+                    require_confluence_a=require_confluence_a,
                     data_source=data_source,
                     starting_balance=starting_balance
                 )
@@ -234,6 +238,8 @@ if __name__ == "__main__":
     parser.add_argument("--modes", nargs="+", default=["itm"], help="Contract modes (itm, 1dte, stock)")
     parser.add_argument("--days", type=int, default=28, help="Days of history")
     parser.add_argument("--data-source", type=str, default="auto", choices=["auto", "alpaca", "yfinance"], help="Market data source")
+    parser.add_argument("--require-confluence-a", action="store_true", default=True, help="Only take Type A if VWAP aligns (A+ Confluence)")
+    parser.add_argument("--allow-standalone-a", dest="require_confluence_a", action="store_false", help="Allow standalone Type A without VWAP")
     parser.add_argument("--balance", type=float, default=25000.0, help="Starting balance")
 
     args = parser.parse_args()
@@ -242,5 +248,6 @@ if __name__ == "__main__":
         modes=args.modes,
         days=args.days,
         data_source=args.data_source,
+        require_confluence_a=args.require_confluence_a,
         starting_balance=args.balance
     )
