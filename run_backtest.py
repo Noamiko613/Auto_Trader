@@ -2,7 +2,12 @@ import argparse
 import sys
 import pandas as pd
 import backtrader as bt
-from src.data_feed.intraday_feed import load_intraday_data, PremarketDataFeed
+from src.data_feed import (
+    load_intraday_data,
+    PremarketDataFeed,
+    is_alpaca_configured,
+    fetch_alpaca_stock_bars
+)
 from src.strategy.premarket_retest import PremarketRetestStrategy
 
 
@@ -10,6 +15,7 @@ def run_backtest(
     symbol: str = "SPY",
     days: int = 28,
     contract_mode: str = "itm",
+    data_source: str = "auto",
     enable_type_b: bool = True,
     csv_out: str = "trade_log.csv"
 ):
@@ -18,8 +24,19 @@ def run_backtest(
     print(f"Instrument: {symbol} | Days: {days} | Contract: {contract_mode.upper()} | Type B: {enable_type_b}")
     print(f"=======================================================\n")
 
-    print(f"[*] Fetching and processing 1-min intraday data with premarket levels...")
-    df = load_intraday_data(symbol=symbol, days=days)
+    # Select data source: Alpaca if configured or requested
+    if data_source == "alpaca" or (data_source == "auto" and is_alpaca_configured()):
+        print(f"[*] Data Source: ALPACA API (credentials detected in .env)")
+        try:
+            df = fetch_alpaca_stock_bars(symbol=symbol, days=days)
+        except Exception as e:
+            print(f"[!] Alpaca fetch notice: {e}")
+            print("[*] Falling back to local cache / yfinance...")
+            df = load_intraday_data(symbol=symbol, days=days)
+    else:
+        print(f"[*] Data Source: LOCAL CACHE / YFINANCE")
+        df = load_intraday_data(symbol=symbol, days=days)
+
     print(f"[+] Loaded {len(df)} 1-minute bars across {df.index.normalize().nunique()} trading days.\n")
 
     cerebro = bt.Cerebro()
@@ -128,6 +145,7 @@ if __name__ == "__main__":
     parser.add_argument("--symbol", type=str, default="SPY", help="Ticker symbol (default: SPY)")
     parser.add_argument("--days", type=int, default=28, help="Days of 1m intraday history (default: 28)")
     parser.add_argument("--contract-mode", type=str, default="itm", choices=["0dte", "1dte", "itm", "stock"], help="Contract type")
+    parser.add_argument("--data-source", type=str, default="auto", choices=["auto", "alpaca", "yfinance"], help="Market data source")
     parser.add_argument("--disable-type-b", action="store_true", help="Disable Type B (VWAP retest)")
     parser.add_argument("--csv", type=str, default="trade_log.csv", help="CSV export filename")
 
@@ -136,6 +154,7 @@ if __name__ == "__main__":
         symbol=args.symbol,
         days=args.days,
         contract_mode=args.contract_mode,
+        data_source=args.data_source,
         enable_type_b=not args.disable_type_b,
         csv_out=args.csv
     )

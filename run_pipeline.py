@@ -3,7 +3,12 @@ import os
 import json
 import pandas as pd
 import backtrader as bt
-from src.data_feed.intraday_feed import load_intraday_data, PremarketDataFeed
+from src.data_feed import (
+    load_intraday_data,
+    PremarketDataFeed,
+    is_alpaca_configured,
+    fetch_alpaca_stock_bars
+)
 from src.strategy.premarket_retest import PremarketRetestStrategy
 from src.reporting.dashboard_generator import generate_dashboard_html
 
@@ -13,11 +18,19 @@ def run_single_backtest(
     days: int,
     contract_mode: str,
     enable_type_b: bool,
+    data_source: str = "auto",
     starting_balance: float = 25000.0
 ) -> dict:
     """Executes a single backtest run and returns structured results."""
     print(f"[*] Running: Symbol={symbol} | Mode={contract_mode.upper()} | TypeB={enable_type_b}...")
-    df = load_intraday_data(symbol=symbol, days=days)
+    
+    if data_source == "alpaca" or (data_source == "auto" and is_alpaca_configured()):
+        try:
+            df = fetch_alpaca_stock_bars(symbol=symbol, days=days)
+        except Exception as e:
+            df = load_intraday_data(symbol=symbol, days=days)
+    else:
+        df = load_intraday_data(symbol=symbol, days=days)
 
     cerebro = bt.Cerebro()
     cerebro.broker.setcash(starting_balance)
@@ -105,6 +118,7 @@ def run_pipeline(
     symbols: list = None,
     modes: list = None,
     days: int = 28,
+    data_source: str = "auto",
     starting_balance: float = 25000.0,
     output_dir: str = "reports"
 ):
@@ -117,7 +131,7 @@ def run_pipeline(
 
     print("\n=======================================================")
     print("STARTING PREMARKET RETEST AUTOMATED PIPELINE")
-    print(f"Symbols: {symbols} | Modes: {modes} | Days: {days}")
+    print(f"Symbols: {symbols} | Modes: {modes} | Days: {days} | Source: {data_source.upper()}")
     print(f"Starting Capital: ${starting_balance:,.2f}")
     print("=======================================================\n")
 
@@ -126,7 +140,6 @@ def run_pipeline(
 
     for sym in symbols:
         for mode in modes:
-            # On SPY, Type B is disabled per our mathematical findings (only A+ and Type A)
             enable_type_b = False if sym == "SPY" else True
             
             try:
@@ -135,10 +148,10 @@ def run_pipeline(
                     days=days,
                     contract_mode=mode,
                     enable_type_b=enable_type_b,
+                    data_source=data_source,
                     starting_balance=starting_balance
                 )
 
-                # Save individual run JSON and CSV
                 run_json_path = os.path.join(runs_dir, f"{sym}_{mode}.json")
                 with open(run_json_path, "w", encoding="utf-8") as f:
                     json.dump(run_res, f, indent=2, default=str)
@@ -155,7 +168,6 @@ def run_pipeline(
             except Exception as e:
                 print(f"[✗] Error running {sym} ({mode}): {e}")
 
-    # Calculate Portfolio Level Metrics
     total_pipeline_trades = len(all_trades)
     total_net_pnl = sum(r["net_pnl"] for r in pipeline_runs)
     final_balance = starting_balance + total_net_pnl
@@ -179,7 +191,6 @@ def run_pipeline(
             f.write(f"| **{r['symbol']}** | `{r['contract_mode'].upper()}` | {r['trades']} | {r['win_rate']:.1f}% | {r['profit_factor']:.2f} | **${r['net_pnl']:,.2f}** | ${r['expectancy']:.2f} |\n")
 
         f.write("\n## Setup Hierarchy Breakdown Across All Trades\n\n")
-        # Global setup breakdown
         global_setups = {}
         for t in all_trades:
             stype = t.get("setup_type", "OTHER")
@@ -222,6 +233,7 @@ if __name__ == "__main__":
     parser.add_argument("--symbols", nargs="+", default=["QQQ", "SPY", "NVDA", "AAPL", "TSLA", "AMD"], help="Symbols to test")
     parser.add_argument("--modes", nargs="+", default=["itm"], help="Contract modes (itm, 1dte, stock)")
     parser.add_argument("--days", type=int, default=28, help="Days of history")
+    parser.add_argument("--data-source", type=str, default="auto", choices=["auto", "alpaca", "yfinance"], help="Market data source")
     parser.add_argument("--balance", type=float, default=25000.0, help="Starting balance")
 
     args = parser.parse_args()
@@ -229,5 +241,6 @@ if __name__ == "__main__":
         symbols=args.symbols,
         modes=args.modes,
         days=args.days,
+        data_source=args.data_source,
         starting_balance=args.balance
     )
