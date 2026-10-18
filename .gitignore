@@ -5,3 +5,4 @@ data/
 backtrader_repo/
 .env
 .env.*
+logs/
