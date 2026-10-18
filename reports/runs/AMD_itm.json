@@ -1,0 +1,49 @@
+{
+  "run_name": "AMD_ITM",
+  "symbol": "AMD",
+  "contract_mode": "itm",
+  "days": 28,
+  "bars_loaded": 7819,
+  "total_setups": 53,
+  "trades": 1,
+  "wins": 1,
+  "losses": 0,
+  "win_rate": 100.0,
+  "net_pnl": 462.12,
+  "profit_factor": 999.0,
+  "avg_win": 462.12,
+  "avg_loss": 0.0,
+  "realized_r": 0.0,
+  "expectancy": 462.12,
+  "setup_breakdown": {
+    "TYPE_A": {
+      "trades": 1,
+      "wins": 1,
+      "net_pnl": 462.12,
+      "win_rate": 100.0
+    }
+  },
+  "trades_list": [
+    {
+      "date": "2026-10-01",
+      "entry_time": "2026-10-01 09:53:00",
+      "exit_time": "2026-10-01 10:08:00",
+      "direction": "SHORT",
+      "setup_type": "TYPE_A",
+      "entry_price": 608.6799926757812,
+      "exit_price": 608.0599975585938,
+      "underlying_points": 0.6199951171875,
+      "hold_minutes": 15.0,
+      "is_winner": true,
+      "t1_hit": true,
+      "exit_reason": "CATASTROPHE_STOP",
+      "banked_trim_pnl": 421.1,
+      "runner_net_pnl": 41.02,
+      "option_net_pnl": 462.12,
+      "total_friction": 8.57,
+      "r_multiple": 2.89,
+      "symbol": "AMD",
+      "contract_mode": "itm"
+    }
+  ]
+}
