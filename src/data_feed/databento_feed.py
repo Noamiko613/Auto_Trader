@@ -52,24 +52,57 @@ def fetch_databento_stock_bars(
 
     if os.path.exists(cache_file):
         print(f"[*] Loading {symbol} ({days}d) from Databento local cache: {cache_file}")
+        print(f"[+] Loaded from local disk — 0 API credits used!")
         df = pd.read_csv(cache_file, parse_dates=True, index_col=0)
     else:
         client = get_databento_client()
-        now = datetime.datetime.now(datetime.timezone.utc)
-        start_time = now - datetime.timedelta(days=days)
+        
+        # Get maximum available end date for the dataset to avoid 422 errors
+        try:
+            range_info = client.metadata.get_dataset_range(dataset=dataset)
+            max_end = pd.Timestamp(range_info.get("end", datetime.datetime.now(datetime.timezone.utc)))
+        except Exception:
+            max_end = pd.Timestamp(datetime.datetime.now(datetime.timezone.utc))
 
-        start_str = start_time.strftime("%Y-%m-%dT00:00:00")
-        end_str = now.strftime("%Y-%m-%dT%H:%M:%S")
+        now_utc = pd.Timestamp(datetime.datetime.now(datetime.timezone.utc))
+        query_end = min(now_utc, max_end)
+        query_start = query_end - datetime.timedelta(days=days)
 
-        print(f"[*] Querying Databento API: dataset={dataset}, symbol={symbol}, schema=ohlcv-1m, start={start_str}...")
-        store = client.timeseries.get_range(
-            dataset=dataset,
-            symbols=symbol,
-            schema="ohlcv-1m",
-            start=start_str,
-            end=end_str,
-            stype_in="raw_symbol"
-        )
+        start_str = query_start.strftime("%Y-%m-%dT00:00:00")
+        end_str = query_end.strftime("%Y-%m-%dT%H:%M:%S")
+
+        # Estimate cost
+        try:
+            est_cost = client.metadata.get_cost(
+                dataset=dataset,
+                symbols=symbol,
+                schema="ohlcv-1m",
+                start=start_str,
+                end=end_str,
+                stype_in="raw_symbol"
+            )
+            print(f"[*] Querying Databento: dataset={dataset}, symbol={symbol}, schema=ohlcv-1m ({days}d) | Est. cost: ${est_cost:.4f}")
+        except Exception:
+            print(f"[*] Querying Databento: dataset={dataset}, symbol={symbol}, schema=ohlcv-1m ({days}d)...")
+
+        try:
+            store = client.timeseries.get_range(
+                dataset=dataset,
+                symbols=symbol,
+                schema="ohlcv-1m",
+                start=start_str,
+                end=end_str,
+                stype_in="raw_symbol"
+            )
+        except Exception as e:
+            err_str = str(e)
+            if "insufficient_funds" in err_str or "402" in err_str:
+                raise ValueError(
+                    f"Databento error: Insufficient credits/budget.\n"
+                    f"Please visit https://databento.com/portal/billing to activate your free $125 credits or set a budget limit.\n"
+                    f"Original error: {err_str}"
+                )
+            raise e
 
         raw_df = store.to_df(
             price_type="float",
@@ -87,7 +120,8 @@ def fetch_databento_stock_bars(
 
         # Cache raw data to disk
         df.to_csv(cache_file)
-        print(f"[+] Cached {len(df)} raw bars from Databento to: {cache_file}")
+        print(f"[+] Successfully cached {len(df)} 1-minute bars to: {cache_file}")
+        print(f"[+] All future runs for {symbol} ({days}d) will use this local file for FREE without re-downloading!")
 
     # Process Pre-Market Levels and Attach Indicator Metadata
     return process_intraday_dataframe(df, symbol=symbol)
