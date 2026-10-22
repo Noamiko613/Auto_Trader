@@ -188,7 +188,7 @@ def run_pipeline(
     starting_balance: float = 25000.0,
     output_dir: str = "reports"
 ):
-    symbols = symbols or ["QQQ", "AMD", "AAPL", "SPY"]
+    symbols = symbols or ["QQQ", "AMD", "AAPL", "SPY", "TSLA", "NVDA", "GOOGL", "AMZN", "META", "ORCL", "MSFT"]
     modes = modes or ["itm"]
 
     os.makedirs(output_dir, exist_ok=True)

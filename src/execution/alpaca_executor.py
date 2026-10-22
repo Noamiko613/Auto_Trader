@@ -59,110 +59,236 @@ class AlpacaOptionsExecutor:
         direction: str,
         current_price: float,
         contract_mode: str = "itm",
-        min_dte: int = 1,
-        max_dte: int = 3
+        min_dte: int = 0,
+        max_dte: int = 5
     ) -> Optional[str]:
         """
         Finds the optimal option contract for the given underlying and direction.
+        Filters by option type (CALL/PUT), expiration window, and strike range near current_price.
         For 'itm': selects deep ITM delta ~0.80 (strike ~ 1-2% ITM).
-        For '1dte' or '0dte': selects near-the-money strike expiring closest.
         """
         from alpaca.trading.requests import GetOptionContractsRequest
         from alpaca.trading.enums import ContractType
 
         target_type = ContractType.CALL if direction.upper() == "LONG" else ContractType.PUT
+        today = datetime.date.today()
 
-        req = GetOptionContractsRequest(
-            underlying_symbols=[underlying.upper()],
-            status="active",
-            limit=100
-        )
-        res = self.trading_client.get_option_contracts(req)
-        contracts = [c for c in res.option_contracts if c.type == target_type]
+        # Calculate strike search range and target strike (~1.5% ITM)
+        if direction.upper() == "LONG":
+            target_strike = current_price * 0.985
+            strike_min = str(int(current_price * 0.90))
+            strike_max = str(int(current_price * 1.02))
+        else:
+            target_strike = current_price * 1.015
+            strike_min = str(int(current_price * 0.98))
+            strike_max = str(int(current_price * 1.10))
 
-        if not contracts:
+        # Query Alpaca with exact type, expiration, and strike range filters
+        exp_start = today + datetime.timedelta(days=min_dte)
+        exp_end = today + datetime.timedelta(days=max(5, max_dte + 2))
+
+        try:
+            req = GetOptionContractsRequest(
+                underlying_symbols=[underlying.upper()],
+                status="active",
+                type=target_type,
+                expiration_date_gte=exp_start,
+                expiration_date_lte=exp_end,
+                strike_price_gte=strike_min,
+                strike_price_lte=strike_max,
+                limit=100
+            )
+            res = self.trading_client.get_option_contracts(req)
+            candidates = res.option_contracts
+        except Exception as e:
+            print(f"[!] Error querying option contracts for {underlying}: {e}")
+            candidates = []
+
+        # Fallback: if narrow strike range returned nothing, broaden strike search
+        if not candidates:
+            try:
+                req = GetOptionContractsRequest(
+                    underlying_symbols=[underlying.upper()],
+                    status="active",
+                    type=target_type,
+                    expiration_date_gte=today,
+                    expiration_date_lte=today + datetime.timedelta(days=14),
+                    limit=100
+                )
+                res = self.trading_client.get_option_contracts(req)
+                candidates = res.option_contracts
+            except Exception as e:
+                print(f"[!] Fallback error querying contracts: {e}")
+                candidates = []
+
+        if not candidates:
             print(f"[!] No active {direction} contracts found for {underlying}")
             return None
 
-        # Filter by expiration date
-        today = datetime.date.today()
-        valid_contracts = []
-        for c in contracts:
+        # Filter by DTE window
+        valid = []
+        for c in candidates:
             exp = c.expiration_date
             if isinstance(exp, str):
                 exp = datetime.datetime.strptime(exp, "%Y-%m-%d").date()
             dte = (exp - today).days
-            if min_dte <= dte <= max_dte or (dte >= 0 and not valid_contracts):
-                valid_contracts.append((c, dte))
+            if dte >= 0:
+                valid.append(c)
 
-        if not valid_contracts:
-            valid_contracts = [(c, (c.expiration_date - today).days if isinstance(c.expiration_date, datetime.date) else 1) for c in contracts]
+        if not valid:
+            valid = candidates
 
-        # Target strike selection
-        # For Call (LONG): ITM strike is BELOW current_price
-        # For Put (SHORT): ITM strike is ABOVE current_price
-        if contract_mode.lower() == "itm":
-            if direction.upper() == "LONG":
-                target_strike = current_price * 0.985  # ~1.5% ITM
-                # Find strike closest to target_strike but <= current_price
-                candidates = [c for c, dte in valid_contracts if float(c.strike_price) <= current_price]
-            else:
-                target_strike = current_price * 1.015  # ~1.5% ITM
-                # Find strike closest to target_strike but >= current_price
-                candidates = [c for c, dte in valid_contracts if float(c.strike_price) >= current_price]
-        else:
-            # ATM
-            target_strike = current_price
-            candidates = [c for c, dte in valid_contracts]
-
-        if not candidates:
-            candidates = [c for c, dte in valid_contracts]
-
-        best_contract = min(candidates, key=lambda c: abs(float(c.strike_price) - target_strike))
+        best_contract = min(valid, key=lambda c: abs(float(c.strike_price) - target_strike))
         return best_contract.symbol
 
+    def get_order_details(self, order_id: str) -> Dict[str, Any]:
+        """Fetches status and filled price for an order ID."""
+        try:
+            order = self.trading_client.get_order_by_id(order_id)
+            filled_price = float(order.filled_avg_price) if getattr(order, "filled_avg_price", None) else None
+            filled_qty = int(order.filled_qty) if getattr(order, "filled_qty", None) else 0
+            return {
+                "order_id": str(order.id),
+                "status": str(order.status),
+                "filled_avg_price": filled_price,
+                "filled_qty": filled_qty,
+                "filled_at": str(order.filled_at) if getattr(order, "filled_at", None) else None
+            }
+        except Exception as e:
+            return {"error": str(e), "order_id": order_id}
+
+    def get_latest_option_price(self, contract_symbol: str) -> Optional[float]:
+        """Fetches the latest mid-price for an option contract."""
+        try:
+            from alpaca.data.requests import OptionLatestQuoteRequest
+            req = OptionLatestQuoteRequest(symbol_or_symbols=contract_symbol)
+            quotes = self.option_data_client.get_option_latest_quote(req)
+            if contract_symbol in quotes:
+                q = quotes[contract_symbol]
+                bid = float(q.bid_price) if q.bid_price else 0.0
+                ask = float(q.ask_price) if q.ask_price else 0.0
+                if bid > 0 and ask > 0:
+                    return round((bid + ask) / 2.0, 2)
+                elif ask > 0:
+                    return ask
+                elif bid > 0:
+                    return bid
+        except Exception:
+            pass
+        return None
+
     def buy_to_open(self, contract_symbol: str, qty: int = 2) -> Dict[str, Any]:
-        """Submits a market buy order to open an option position."""
+        """Submits a market buy order to open an option position with buying power protection."""
+        import time
         from alpaca.trading.requests import MarketOrderRequest
         from alpaca.trading.enums import OrderSide, TimeInForce
 
-        req = MarketOrderRequest(
-            symbol=contract_symbol,
-            qty=qty,
-            side=OrderSide.BUY,
-            time_in_force=TimeInForce.DAY
-        )
-        order = self.trading_client.submit_order(req)
-        print(f"[Alpaca] BOUGHT TO OPEN {qty}x {contract_symbol} (Order ID: {order.id})")
-        return {
-            "order_id": str(order.id),
-            "symbol": contract_symbol,
-            "qty": qty,
-            "side": "BUY",
-            "status": str(order.status)
-        }
+        # Verify options buying power
+        try:
+            acc = self.trading_client.get_account()
+            opt_bp = float(acc.options_buying_power) if getattr(acc, "options_buying_power", None) else float(acc.cash)
+        except Exception:
+            opt_bp = 999999.0
+
+        est_price = self.get_latest_option_price(contract_symbol)
+        if est_price and est_price > 0:
+            total_cost = est_price * 100.0 * qty
+            if total_cost > opt_bp:
+                if (est_price * 100.0 <= opt_bp) and qty > 1:
+                    print(f"[Alpaca] Adjusting qty from {qty} to 1 to fit options buying power (${opt_bp:,.2f})")
+                    qty = 1
+                else:
+                    err_msg = f"Insufficient options buying power: Required ~${total_cost:,.2f}, Available ${opt_bp:,.2f}"
+                    print(f"[Alpaca] BUY ORDER ABORTED: {err_msg}")
+                    return {
+                        "error": err_msg,
+                        "success": False,
+                        "symbol": contract_symbol,
+                        "qty": qty,
+                        "status": "REJECTED"
+                    }
+
+        try:
+            req = MarketOrderRequest(
+                symbol=contract_symbol,
+                qty=qty,
+                side=OrderSide.BUY,
+                time_in_force=TimeInForce.DAY
+            )
+            order = self.trading_client.submit_order(req)
+            order_id = str(order.id)
+            print(f"[Alpaca] BOUGHT TO OPEN {qty}x {contract_symbol} (Order ID: {order_id})")
+
+            # Brief pause to check if fill price is immediately available
+            filled_price = float(order.filled_avg_price) if getattr(order, "filled_avg_price", None) else None
+            if not filled_price:
+                time.sleep(0.4)
+                details = self.get_order_details(order_id)
+                filled_price = details.get("filled_avg_price")
+
+            return {
+                "order_id": order_id,
+                "symbol": contract_symbol,
+                "qty": qty,
+                "side": "BUY",
+                "status": str(order.status),
+                "filled_avg_price": filled_price,
+                "success": True
+            }
+        except Exception as e:
+            print(f"[Alpaca] BUY ORDER FAILED for {contract_symbol}: {e}")
+            return {
+                "error": str(e),
+                "success": False,
+                "symbol": contract_symbol,
+                "qty": qty,
+                "status": "FAILED"
+            }
 
     def sell_to_close(self, contract_symbol: str, qty: int = 1, reason: str = "TRIM") -> Dict[str, Any]:
         """Submits a market sell order to close or trim an open option position."""
+        import time
         from alpaca.trading.requests import MarketOrderRequest
         from alpaca.trading.enums import OrderSide, TimeInForce
 
-        req = MarketOrderRequest(
-            symbol=contract_symbol,
-            qty=qty,
-            side=OrderSide.SELL,
-            time_in_force=TimeInForce.DAY
-        )
-        order = self.trading_client.submit_order(req)
-        print(f"[Alpaca] SOLD TO CLOSE ({reason}) {qty}x {contract_symbol} (Order ID: {order.id})")
-        return {
-            "order_id": str(order.id),
-            "symbol": contract_symbol,
-            "qty": qty,
-            "side": "SELL",
-            "reason": reason,
-            "status": str(order.status)
-        }
+        try:
+            req = MarketOrderRequest(
+                symbol=contract_symbol,
+                qty=qty,
+                side=OrderSide.SELL,
+                time_in_force=TimeInForce.DAY
+            )
+            order = self.trading_client.submit_order(req)
+            order_id = str(order.id)
+            print(f"[Alpaca] SOLD TO CLOSE ({reason}) {qty}x {contract_symbol} (Order ID: {order_id})")
+
+            # Brief pause to check if fill price is immediately available
+            filled_price = float(order.filled_avg_price) if getattr(order, "filled_avg_price", None) else None
+            if not filled_price:
+                time.sleep(0.4)
+                details = self.get_order_details(order_id)
+                filled_price = details.get("filled_avg_price")
+
+            return {
+                "order_id": order_id,
+                "symbol": contract_symbol,
+                "qty": qty,
+                "side": "SELL",
+                "reason": reason,
+                "status": str(order.status),
+                "filled_avg_price": filled_price,
+                "success": True
+            }
+        except Exception as e:
+            print(f"[Alpaca] SELL ORDER NOTICE ({reason}) for {contract_symbol}: {e}")
+            return {
+                "error": str(e),
+                "success": False,
+                "symbol": contract_symbol,
+                "qty": qty,
+                "reason": reason,
+                "status": "FAILED"
+            }
 
     def get_open_positions(self) -> List[Dict[str, Any]]:
         """Retrieves all open positions from Alpaca."""
@@ -179,3 +305,4 @@ class AlpacaOptionsExecutor:
                 "unrealized_plpc": float(p.unrealized_plpc) if p.unrealized_plpc else 0.0
             })
         return res
+

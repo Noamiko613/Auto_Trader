@@ -102,6 +102,7 @@ def run_trader(
     print(f"Contract Mode: {contract_mode.upper()} (Deep ITM Delta ~0.80)")
     print(f"Poll Interval: {poll_interval}s")
     print(f"Log Output:    {log_file}")
+    print(f"Trade Journal: logs/trade_log.txt (JSON: logs/trades.json)")
     print("=" * 75 + "\n")
 
     if not dry_run and not is_alpaca_configured():
@@ -176,12 +177,14 @@ def run_trader(
             log(f"[!] Exception in main loop: {e}")
             time.sleep(5)
 
-    log("Shutdown complete. All state persisted.")
+    if "engine" in locals() and hasattr(engine, "trade_logger"):
+        engine.trade_logger.sync_all()
+    log("Shutdown complete. All state and trade logs persisted.")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Auto_Trader Live Background Daemon")
-    parser.add_argument("--symbols", nargs="+", default=["QQQ", "AMD", "AAPL", "SPY"], help="Symbols to trade")
+    parser.add_argument("--symbols", nargs="+", default=["QQQ", "AMD", "AAPL", "SPY", "TSLA", "NVDA", "GOOGL", "AMZN", "META", "ORCL", "MSFT"], help="Symbols to trade")
     parser.add_argument("--mode", type=str, default="itm", choices=["itm", "1dte", "stock"], help="Contract mode")
     parser.add_argument("--poll-interval", type=int, default=15, help="Poll interval in seconds")
     parser.add_argument("--dry-run", action="store_true", help="Simulate signals without placing real broker orders")

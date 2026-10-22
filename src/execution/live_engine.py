@@ -11,6 +11,7 @@ from typing import Dict, List, Optional, Any
 import pandas as pd
 
 from .alpaca_executor import AlpacaOptionsExecutor
+from .trade_logger import TradeLogger
 from ..strategy.state_machine import StrategyState, SetupType, TradeDirection
 
 
@@ -47,13 +48,19 @@ class AssetState:
 
     # Position tracking
     contract_symbol: Optional[str] = None
+    contract_type: str = "CALL"
     entry_time: Optional[datetime.datetime] = None
     entry_underlying_price: float = 0.0
+    entry_option_price: float = 0.0
+    contracts_initial: int = 0
     contracts_open: int = 0
     t1_hit: bool = False
     target_hod_lod: float = 0.0
     target_t2: float = 0.0
     stop_price: float = 0.0
+    trade_id: Optional[str] = None
+    entry_reason_desc: str = ""
+
 
 
 class LiveTradingEngine:
@@ -78,6 +85,7 @@ class LiveTradingEngine:
         self.log_callback = log_callback or self._default_log
 
         self.executor = AlpacaOptionsExecutor(paper=paper) if not dry_run else None
+        self.trade_logger = TradeLogger(log_dir="logs")
 
         # Empirical Asset Profiles
         self.profiles: Dict[str, AssetState] = {
@@ -112,6 +120,22 @@ class LiveTradingEngine:
                 direction_filter="long_only",
                 max_loss_per_trade=0.0,
                 description="A+ Confluence + Type B longs-only"
+            ),
+            "TSLA": AssetState(
+                symbol="TSLA",
+                enable_type_b=False,
+                require_confluence_a=False,
+                direction_filter="both",
+                max_loss_per_trade=150.0,
+                description="Type A breakout retests with $150 loss cap"
+            ),
+            "NVDA": AssetState(
+                symbol="NVDA",
+                enable_type_b=False,
+                require_confluence_a=True,
+                direction_filter="long_only",
+                max_loss_per_trade=80.0,
+                description="Confluence longs with tight $80 loss cap"
             ),
         }
 
@@ -353,32 +377,40 @@ class LiveTradingEngine:
     def _execute_entry(self, asset: AssetState, fill_price: float, level: float, bar_time: datetime.datetime):
         asset.entry_time = bar_time
         asset.entry_underlying_price = fill_price
+        asset.contracts_initial = self.contracts
         asset.contracts_open = self.contracts
         asset.t1_hit = False
 
-        pm_range = asset.pmh - asset.pml
+        pm_range = max(0.50, asset.pmh - asset.pml)
         stop_dist = max(0.15, 0.30 * pm_range)
+        contract_type = "CALL" if asset.direction == TradeDirection.LONG else "PUT"
+        retest_label = "A_PLUS_CONFLUENCE" if asset.is_confluence_a_plus else (asset.setup_type.value if asset.setup_type else "TYPE_A")
 
         if asset.direction == TradeDirection.LONG:
             asset.stop_price = max(level - 0.05, fill_price - stop_dist)
             asset.target_hod_lod = asset.max_extension
             asset.target_t2 = asset.target_hod_lod + 0.5 * pm_range
             asset.traded_levels_today.add(("LONG", round(level, 1)))
+            entry_reason = (
+                f"Confirmed {retest_label} LONG breakout retest holding above ${level:.2f} "
+                f"(confirmation at ${asset.confirmation_price:.2f}, retest candle low at ${fill_price:.2f})"
+            )
         else:
             asset.stop_price = min(level + 0.05, fill_price + stop_dist)
             asset.target_hod_lod = asset.min_extension
             asset.target_t2 = asset.target_hod_lod - 0.5 * pm_range
             asset.traded_levels_today.add(("SHORT", round(level, 1)))
+            entry_reason = (
+                f"Confirmed {retest_label} SHORT breakdown retest rejecting below ${level:.2f} "
+                f"(confirmation at ${asset.confirmation_price:.2f}, retest candle high at ${fill_price:.2f})"
+            )
 
-        asset.state = StrategyState.IN_POSITION
-        asset.daily_trade_count += 1
+        # Default estimated option price (~0.80 delta ITM)
+        est_option_price = max(1.0, round(fill_price * 0.015, 2))
+        contract_symbol = f"{asset.symbol}_{contract_type}_SIM"
+        trade_contracts = self.contracts
 
-        self.log_callback(
-            f"⚡ ENTRY TRIGGERED: {asset.symbol} {asset.direction.value} @ ${fill_price:.2f} | "
-            f"Stop: ${asset.stop_price:.2f} | T1: ${asset.target_hod_lod:.2f} | T2: ${asset.target_t2:.2f}"
-        )
-
-        # Place Order via Alpaca
+        # Place Order via Alpaca if paper/live
         if not self.dry_run and self.executor:
             contract = self.executor.find_best_option_contract(
                 underlying=asset.symbol,
@@ -386,102 +418,263 @@ class LiveTradingEngine:
                 current_price=fill_price,
                 contract_mode=self.contract_mode
             )
-            if contract:
-                asset.contract_symbol = contract
-                self.executor.buy_to_open(contract_symbol=contract, qty=self.contracts)
+            if not contract:
+                self.log_callback(f"[!] Could not find active option contract for {asset.symbol}. Entry aborted.")
+                asset.state = StrategyState.IDLE
+                return
+
+            contract_symbol = contract
+            order_res = self.executor.buy_to_open(contract_symbol=contract, qty=self.contracts)
+            if not order_res.get("success", False):
+                self.log_callback(f"[!] Broker buy order rejected for {asset.symbol}: {order_res.get('error')}. Entry aborted.")
+                asset.state = StrategyState.IDLE
+                return
+
+            asset.contract_symbol = contract
+            trade_contracts = order_res.get("qty", self.contracts)
+            filled_price = order_res.get("filled_avg_price")
+            if filled_price:
+                est_option_price = float(filled_price)
             else:
-                self.log_callback(f"[!] Could not find valid option contract for {asset.symbol}. Trading underlying sim.")
+                quote_price = self.executor.get_latest_option_price(contract)
+                if quote_price:
+                    est_option_price = float(quote_price)
+        else:
+            asset.contract_symbol = contract_symbol
+
+        asset.contracts_initial = trade_contracts
+        asset.contracts_open = trade_contracts
+        asset.entry_option_price = est_option_price
+        asset.state = StrategyState.IN_POSITION
+        asset.daily_trade_count += 1
+        asset.entry_reason_desc = entry_reason
+
+        # Record trade entry in TradeLogger
+        trade_id = self.trade_logger.start_trade(
+            symbol=asset.symbol,
+            direction=asset.direction.value,
+            contract_symbol=contract_symbol,
+            contract_type=contract_type,
+            setup_type=retest_label,
+            entry_time=bar_time,
+            entry_underlying_price=fill_price,
+            entry_option_price=est_option_price,
+            initial_contracts=trade_contracts,
+            entry_reason=entry_reason,
+            retest_level=level,
+            stop_price=asset.stop_price,
+            target_t1=asset.target_hod_lod,
+            target_t2=asset.target_t2
+        )
+        asset.trade_id = trade_id
+
+        self.log_callback(
+            f"⚡ ENTRY TRIGGERED [{trade_id}]: {asset.symbol} {asset.direction.value} ({contract_symbol}) "
+            f"@ ${fill_price:.2f} (Opt: ${est_option_price:.2f}) | Stop: ${asset.stop_price:.2f} | "
+            f"T1: ${asset.target_hod_lod:.2f} | T2: ${asset.target_t2:.2f}"
+        )
 
     def _manage_position(self, asset: AssetState, bar: Dict[str, Any], vwap: float, ema9: float, atr: float):
         current_price = bar["close"]
-        hold_minutes = (bar["timestamp"] - asset.entry_time).total_seconds() / 60.0
+        bar_time = bar["timestamp"]
+        hold_minutes = (bar_time - asset.entry_time).total_seconds() / 60.0
+
+        # Safety EOD flatten (15:30 ET)
+        if bar_time.time() >= datetime.time(15, 30):
+            self.log_callback(f"[{asset.symbol}] EOD FLATTEN AT 15:30 ET")
+            self._exit_trade(asset, current_price, reason="EOD_FLATTEN", bar_time=bar_time)
+            return
 
         # Loss cap check
         if asset.max_loss_per_trade > 0:
-            if asset.direction == TradeDirection.LONG:
-                pts = current_price - asset.entry_underlying_price
-            else:
-                pts = asset.entry_underlying_price - current_price
-            # Delta ~ 0.80 for ITM
+            pts = (current_price - asset.entry_underlying_price) if asset.direction == TradeDirection.LONG else (asset.entry_underlying_price - current_price)
             approx_opt_pnl = pts * 100.0 * 0.80 * asset.contracts_open
             if approx_opt_pnl <= -asset.max_loss_per_trade:
                 self.log_callback(f"[{asset.symbol}] MAX LOSS CAP HIT (-${asset.max_loss_per_trade:.2f})")
-                self._exit_trade(asset, current_price, reason="MAX_LOSS_CAP")
+                self._exit_trade(asset, current_price, reason="MAX_LOSS_CAP", bar_time=bar_time)
                 return
 
         # Max hold time
         if hold_minutes >= 30:
             self.log_callback(f"[{asset.symbol}] MAX HOLD TIME REACHED (30m)")
-            self._exit_trade(asset, current_price, reason="MAX_HOLD_TIME")
+            self._exit_trade(asset, current_price, reason="MAX_HOLD_TIME", bar_time=bar_time)
             return
 
         if asset.direction == TradeDirection.LONG:
             # Stop Loss
             if current_price < asset.stop_price:
                 reason = "TRAIL_STOP" if asset.t1_hit else "STOP_LOSS"
-                self._exit_trade(asset, current_price, reason=reason)
+                self._exit_trade(asset, current_price, reason=reason, bar_time=bar_time)
                 return
 
             # T1 Trim 50%
             if not asset.t1_hit and current_price >= asset.target_hod_lod:
                 asset.t1_hit = True
-                trim_qty = asset.contracts_open // 2
-                if trim_qty > 0:
-                    asset.contracts_open -= trim_qty
-                    if not self.dry_run and self.executor and asset.contract_symbol:
-                        self.executor.sell_to_close(contract_symbol=asset.contract_symbol, qty=trim_qty, reason="T1_TRIM")
-                    self.log_callback(f"[{asset.symbol}] T1 HIT! Banked 50% trim @ ${current_price:.2f}. Stop -> Breakeven ${asset.entry_underlying_price:.2f}")
+                trim_qty = max(1, asset.contracts_open // 2)
+                asset.contracts_open -= trim_qty
+
+                trim_option_price = max(0.05, asset.entry_option_price + ((current_price - asset.entry_underlying_price) * 0.80))
+                if not self.dry_run and self.executor and asset.contract_symbol:
+                    res = self.executor.sell_to_close(contract_symbol=asset.contract_symbol, qty=trim_qty, reason="T1_TRIM")
+                    if res.get("filled_avg_price"):
+                        trim_option_price = float(res["filled_avg_price"])
+
+                trim_pnl = (trim_option_price - asset.entry_option_price) * 100.0 * trim_qty
                 asset.stop_price = asset.entry_underlying_price
+
+                trim_reason = f"T1 Target reached at morning HOD (${asset.target_hod_lod:.2f})"
+                if asset.trade_id:
+                    self.trade_logger.record_trim(
+                        trade_id=asset.trade_id,
+                        trim_time=bar_time,
+                        trim_underlying_price=current_price,
+                        trim_option_price=trim_option_price,
+                        trim_qty=trim_qty,
+                        trim_reason=trim_reason,
+                        banked_trim_pnl=trim_pnl
+                    )
+
+                self.log_callback(
+                    f"[{asset.symbol}] T1 HIT! Banked 50% trim ({trim_qty}x) @ ${current_price:.2f} "
+                    f"(PnL: ${trim_pnl:+,.2f}). Stop -> Breakeven ${asset.entry_underlying_price:.2f}"
+                )
 
             # T2 Extension
             if asset.t1_hit and current_price >= asset.target_t2:
-                self._exit_trade(asset, current_price, reason="T2_TARGET_HIT")
+                self._exit_trade(asset, current_price, reason="T2_TARGET_HIT", bar_time=bar_time)
                 return
 
             # Trailing stop
             if asset.t1_hit:
                 trail = max(bar["low"] - 0.03, ema9 - 0.08, asset.entry_underlying_price)
                 if trail > asset.stop_price:
-                    asset.stop_price = trail
+                    old_stop = asset.stop_price
+                    asset.stop_price = round(trail, 2)
+                    if asset.trade_id:
+                        self.trade_logger.record_event(
+                            trade_id=asset.trade_id,
+                            timestamp=bar_time,
+                            event_type="TRAIL_STOP",
+                            description=f"Trailing stop adjusted from ${old_stop:.2f} to ${asset.stop_price:.2f}"
+                        )
 
         elif asset.direction == TradeDirection.SHORT:
             if current_price > asset.stop_price:
                 reason = "TRAIL_STOP" if asset.t1_hit else "STOP_LOSS"
-                self._exit_trade(asset, current_price, reason=reason)
+                self._exit_trade(asset, current_price, reason=reason, bar_time=bar_time)
                 return
 
             if not asset.t1_hit and current_price <= asset.target_hod_lod:
                 asset.t1_hit = True
-                trim_qty = asset.contracts_open // 2
-                if trim_qty > 0:
-                    asset.contracts_open -= trim_qty
-                    if not self.dry_run and self.executor and asset.contract_symbol:
-                        self.executor.sell_to_close(contract_symbol=asset.contract_symbol, qty=trim_qty, reason="T1_TRIM")
-                    self.log_callback(f"[{asset.symbol}] T1 HIT! Banked 50% trim @ ${current_price:.2f}. Stop -> Breakeven ${asset.entry_underlying_price:.2f}")
+                trim_qty = max(1, asset.contracts_open // 2)
+                asset.contracts_open -= trim_qty
+
+                trim_option_price = max(0.05, asset.entry_option_price + ((asset.entry_underlying_price - current_price) * 0.80))
+                if not self.dry_run and self.executor and asset.contract_symbol:
+                    res = self.executor.sell_to_close(contract_symbol=asset.contract_symbol, qty=trim_qty, reason="T1_TRIM")
+                    if res.get("filled_avg_price"):
+                        trim_option_price = float(res["filled_avg_price"])
+
+                trim_pnl = (trim_option_price - asset.entry_option_price) * 100.0 * trim_qty
                 asset.stop_price = asset.entry_underlying_price
 
+                trim_reason = f"T1 Target reached at morning LOD (${asset.target_hod_lod:.2f})"
+                if asset.trade_id:
+                    self.trade_logger.record_trim(
+                        trade_id=asset.trade_id,
+                        trim_time=bar_time,
+                        trim_underlying_price=current_price,
+                        trim_option_price=trim_option_price,
+                        trim_qty=trim_qty,
+                        trim_reason=trim_reason,
+                        banked_trim_pnl=trim_pnl
+                    )
+
+                self.log_callback(
+                    f"[{asset.symbol}] T1 HIT! Banked 50% trim ({trim_qty}x) @ ${current_price:.2f} "
+                    f"(PnL: ${trim_pnl:+,.2f}). Stop -> Breakeven ${asset.entry_underlying_price:.2f}"
+                )
+
             if asset.t1_hit and current_price <= asset.target_t2:
-                self._exit_trade(asset, current_price, reason="T2_TARGET_HIT")
+                self._exit_trade(asset, current_price, reason="T2_TARGET_HIT", bar_time=bar_time)
                 return
 
             if asset.t1_hit:
                 trail = min(bar["high"] + 0.03, ema9 + 0.08, asset.entry_underlying_price)
                 if trail < asset.stop_price:
-                    asset.stop_price = trail
+                    old_stop = asset.stop_price
+                    asset.stop_price = round(trail, 2)
+                    if asset.trade_id:
+                        self.trade_logger.record_event(
+                            trade_id=asset.trade_id,
+                            timestamp=bar_time,
+                            event_type="TRAIL_STOP",
+                            description=f"Trailing stop adjusted from ${old_stop:.2f} to ${asset.stop_price:.2f}"
+                        )
 
-    def _exit_trade(self, asset: AssetState, exit_price: float, reason: str):
-        if not self.dry_run and self.executor and asset.contract_symbol and asset.contracts_open > 0:
-            self.executor.sell_to_close(contract_symbol=asset.contract_symbol, qty=asset.contracts_open, reason=reason)
+    def _exit_trade(self, asset: AssetState, exit_price: float, reason: str, bar_time: Optional[datetime.datetime] = None):
+        exit_dt = bar_time or datetime.datetime.now()
+        remaining_qty = asset.contracts_open
 
+        # Execute Alpaca Sell Order if live/paper
+        exit_option_price = None
+        if not self.dry_run and self.executor and asset.contract_symbol and remaining_qty > 0:
+            try:
+                res = self.executor.sell_to_close(contract_symbol=asset.contract_symbol, qty=remaining_qty, reason=reason)
+                if res.get("filled_avg_price"):
+                    exit_option_price = float(res["filled_avg_price"])
+            except Exception as e:
+                self.log_callback(f"[!] Notice executing broker sell order for {asset.symbol}: {e}")
+
+        # Calculate underlying points
         if asset.direction == TradeDirection.LONG:
             pts = exit_price - asset.entry_underlying_price
         else:
             pts = asset.entry_underlying_price - exit_price
 
-        self.log_callback(f"[{asset.symbol}] TRADE CLOSED ({reason}) @ ${exit_price:.2f} | Underlying move: {pts:+.2f} pts")
+        # If option price not returned by broker, estimate based on delta ~0.80
+        if exit_option_price is None:
+            exit_option_price = max(0.01, round(asset.entry_option_price + (pts * 0.80), 2))
 
+        runner_pnl = (exit_option_price - asset.entry_option_price) * 100.0 * remaining_qty
+
+        # Descriptive explanation of exit reason
+        if reason == "T2_TARGET_HIT":
+            detailed_reason = f"Full 1.5x Premarket Range Extension target reached at ${asset.target_t2:.2f}"
+        elif reason == "STOP_LOSS":
+            detailed_reason = f"Underlying price breached initial stop loss level at ${asset.stop_price:.2f}"
+        elif reason == "TRAIL_STOP":
+            detailed_reason = f"Price retraced into raised breakeven/trailing stop at ${asset.stop_price:.2f}"
+        elif reason == "MAX_LOSS_CAP":
+            detailed_reason = f"Exceeded risk parameter: Max loss cap of ${asset.max_loss_per_trade:.2f} reached"
+        elif reason == "MAX_HOLD_TIME":
+            detailed_reason = "30-minute maximum trade holding window elapsed"
+        elif reason == "EOD_FLATTEN":
+            detailed_reason = "15:30 ET session close end-of-day safety flatten"
+        else:
+            detailed_reason = f"Trade exited on condition: {reason}"
+
+        # Close trade in TradeLogger
+        if asset.trade_id:
+            self.trade_logger.close_trade(
+                trade_id=asset.trade_id,
+                exit_time=exit_dt,
+                exit_underlying_price=exit_price,
+                exit_option_price=exit_option_price,
+                exit_reason=reason,
+                detailed_exit_reason=detailed_reason,
+                runner_pnl=runner_pnl,
+                remaining_qty=remaining_qty
+            )
+
+        self.log_callback(
+            f"[{asset.symbol}] TRADE CLOSED ({reason}) @ ${exit_price:.2f} (Opt: ${exit_option_price:.2f}) | "
+            f"Underlying: {pts:+.2f} pts | Runner PnL: ${runner_pnl:+,.2f} | Reason: {detailed_reason}"
+        )
+
+        # In-memory log backwards compatibility
         self.trade_log.append({
-            "timestamp": datetime.datetime.now(),
+            "timestamp": exit_dt,
             "symbol": asset.symbol,
             "direction": asset.direction.value,
             "setup_type": asset.setup_type.value if asset.setup_type else "TYPE_A",
@@ -494,4 +687,7 @@ class LiveTradingEngine:
 
         asset.state = StrategyState.IDLE
         asset.contracts_open = 0
+        asset.contracts_initial = 0
         asset.contract_symbol = None
+        asset.trade_id = None
+
