@@ -51,8 +51,10 @@ Do not regress these without an explicit user decision:
 - **Discipline**: one position at a time, global max 2 entries/day, and a
   lockout after any losing trade or failed setup. A stop-out is a failed setup
   even if a T1 trim left total PnL positive.
-- **Universe** defaults to QQQ and SPY. `start_trader.bat` passes no args, so
-  script defaults are the live config.
+- **Universe** defaults to the original multi-asset list
+  (QQQ, AMD, AAPL, SPY, TSLA, NVDA, GOOGL, AMZN, META, ORCL, MSFT) because
+  `start_trader.bat` passes no args and the user explicitly restored that
+  default. The spec-recommended focused run is `--symbols QQQ SPY`.
 - **Fills**: a submitted order is not a filled order. Require `filled_qty > 0`;
   cancel any unfilled remainder and re-check once after cancel.
 - **Restarts**: reconcile broker positions and rehydrate daily counters before
@@ -95,6 +97,8 @@ Use `pytest tests -q` unless the data is present.
 
 - Branch: `feature/execution-fixes`
 - Commit: `2e85cc5 fix(live): enforce spec-compliant retest execution and risk rules`
+- Default universe was restored to the original 11-symbol list at the user's
+  request; use `--symbols QQQ SPY` for the spec-focused universe.
 - `to_do.md` is deliberately left untracked (user's review document).
 - The room-to-target filter is `MIN_ROOM_TO_TARGET_ATR = 0.5`. Decision:
   keep it. The oct-21 trades had $0.38–$0.98 of room and would not have been

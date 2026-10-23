@@ -285,8 +285,8 @@ if __name__ == "__main__":
     parser.add_argument(
         "--symbols",
         nargs="+",
-        default=["QQQ", "SPY"],
-        help="Symbols to trade (default: QQQ SPY)",
+        default=["QQQ", "AMD", "AAPL", "SPY", "TSLA", "NVDA", "GOOGL", "AMZN", "META", "ORCL", "MSFT"],
+        help="Symbols to trade (default: original multi-asset list)",
     )
     parser.add_argument("--mode", type=str, default="itm", choices=["itm", "1dte", "stock"], help="Contract mode")
     parser.add_argument("--poll-interval", type=int, default=15, help="Poll interval in seconds")
