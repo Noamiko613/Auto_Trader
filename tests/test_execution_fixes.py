@@ -1,0 +1,444 @@
+"""Regression tests for the execution fixes on feature/execution-fixes.
+
+Covers the rules that the live logs exposed:
+  * a retest must actually touch the level
+  * the initial stop is always level -/+ $0.05
+  * T1 trims on the bar extreme (not the close)
+  * pre-T1 stops use a completed 5-minute close, wicks hold
+  * an intrabar blow-through is the backup invalidation
+  * loss lockout is based on total PnL / failed setup, not runner PnL
+  * indicators and 5-minute bars are isolated to the current session
+"""
+import datetime
+
+import pandas as pd
+import pytest
+
+from src.execution.live_engine import (
+    LiveTradingEngine,
+    _normalize_bar,
+    STOP_BUFFER,
+)
+from src.execution.trade_logger import TradeLogger
+from src.strategy.state_machine import StrategyState, SetupType, TradeDirection
+
+
+def make_engine(tmp_path, messages=None):
+    msgs = messages if messages is not None else []
+    engine = LiveTradingEngine(
+        symbols=["QQQ"],
+        dry_run=True,
+        contracts=2,
+        log_callback=msgs.append,
+    )
+    engine.trade_logger = TradeLogger(log_dir=str(tmp_path))
+    return engine, msgs
+
+
+def arm_long(engine, level=100.0, atr=1.0):
+    asset = engine.assets["QQQ"]
+    asset.current_date = datetime.date(2026, 10, 22)
+    asset.state = StrategyState.ARMED_A
+    asset.setup_type = SetupType.TYPE_A
+    asset.direction = TradeDirection.LONG
+    asset.retest_level = level
+    asset.confirmation_price = level + 0.30
+    asset.max_extension = level + 0.40
+    asset.armed_time = datetime.datetime(2026, 10, 22, 9, 40, 0)
+    return asset
+
+
+def arm_short(engine, level=100.0, atr=1.0):
+    asset = engine.assets["QQQ"]
+    asset.current_date = datetime.date(2026, 10, 22)
+    asset.state = StrategyState.ARMED_A
+    asset.setup_type = SetupType.TYPE_A
+    asset.direction = TradeDirection.SHORT
+    asset.retest_level = level
+    asset.confirmation_price = level - 0.30
+    asset.min_extension = level - 0.40
+    asset.armed_time = datetime.datetime(2026, 10, 22, 9, 40, 0)
+    return asset
+
+
+def bar(ts, o, h, l, c, v=1000.0):
+    return {
+        "timestamp": datetime.datetime.fromisoformat(ts),
+        "open": o,
+        "high": h,
+        "low": l,
+        "close": c,
+        "volume": v,
+    }
+
+
+def position(engine, long=True):
+    asset = engine.assets["QQQ"]
+    asset.current_date = datetime.date(2026, 10, 22)
+    asset.state = StrategyState.IN_POSITION
+    asset.direction = TradeDirection.LONG if long else TradeDirection.SHORT
+    asset.entry_time = datetime.datetime(2026, 10, 22, 9, 45, 0)
+    asset.entry_underlying_price = 100.0
+    asset.entry_option_price = 2.0
+    asset.contracts_initial = 2
+    asset.contracts_open = 2
+    asset.t1_hit = False
+    asset.stop_price = 99.95 if long else 100.05
+    asset.initial_stop_price = asset.stop_price
+    asset.target_hod_lod = 101.0 if long else 99.0
+    asset.target_t2 = 102.0 if long else 98.0
+    asset.trade_id = None
+    asset.contract_symbol = None
+    return asset
+
+
+def seed_bars(engine, bars):
+    for b in bars:
+        engine._append_bar("QQQ", _normalize_bar(b))
+
+
+def long_setup_bars():
+    """Premarket range, 5m breakout confirmation, and a touching retest."""
+    return [
+        # True premarket high/low: PMH 100.00 / PML 99.00.
+        bar("2026-10-22T04:00:00", 99.5, 100.0, 99.0, 99.6),
+        # 09:30-09:35 opening candle closes at 100.90, comfortably above PMH.
+        bar("2026-10-22T09:30:00", 100.1, 100.3, 99.90, 100.2),
+        bar("2026-10-22T09:31:00", 100.2, 100.4, 100.15, 100.3),
+        bar("2026-10-22T09:32:00", 100.3, 100.5, 100.20, 100.4),
+        bar("2026-10-22T09:33:00", 100.4, 100.7, 100.30, 100.6),
+        bar("2026-10-22T09:34:00", 100.6, 101.2, 100.50, 100.9),
+        # Retest: wick touches 100.00 and closes back above the level.
+        bar("2026-10-22T09:35:00", 100.9, 101.0, 99.95, 100.5),
+    ]
+
+
+def test_retest_requires_actual_touch_and_stop_is_below_level(tmp_path):
+    engine, _ = make_engine(tmp_path)
+    asset = arm_long(engine)
+
+    # Low stays above the level: no touch, no entry.
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 100.3, 100.6, 100.05, 100.4),
+        vwap=100.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.ARMED_A
+
+    # Wick touches the level and closes back above: entry, stop below level.
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:42:00", 100.3, 101.0, 99.98, 100.5),
+        vwap=100.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IN_POSITION
+    assert asset.stop_price == pytest.approx(100.0 - STOP_BUFFER)
+    assert asset.initial_stop_price == pytest.approx(100.0 - STOP_BUFFER)
+
+
+def test_short_stop_is_above_level_and_requires_touch(tmp_path):
+    engine, _ = make_engine(tmp_path)
+    asset = arm_short(engine)
+
+    # High stays below the level: no touch.
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 99.7, 99.95, 99.4, 99.6),
+        vwap=100.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.ARMED_A
+
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:42:00", 99.6, 100.02, 99.0, 99.5),
+        vwap=100.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IN_POSITION
+    assert asset.stop_price == pytest.approx(100.0 + STOP_BUFFER)
+    assert asset.initial_stop_price == pytest.approx(100.0 + STOP_BUFFER)
+
+
+def test_t1_trims_on_bar_high_not_close(tmp_path):
+    engine, _ = make_engine(tmp_path)
+    asset = position(engine, long=True)
+
+    # The high tags T1, but the close is well below it. The trim must still fire.
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:50:00", 100.2, 101.05, 100.1, 100.30),
+        vwap=100.0,
+        ema9=100.2,
+        atr=1.0,
+    )
+
+    assert asset.t1_hit is True
+    assert asset.contracts_open == 1
+    assert asset.banked_trim_pnl != 0.0
+    assert asset.stop_price == pytest.approx(100.0)
+
+
+def test_wick_through_stop_holds_but_five_min_close_exits(tmp_path):
+    engine, messages = make_engine(tmp_path)
+    asset = position(engine, long=True)
+
+    # 09:45-09:49: one wick below the stop, but every close holds above it.
+    seed_bars(engine, [
+        bar("2026-10-22T09:45:00", 100.0, 100.10, 99.90, 100.05),
+        bar("2026-10-22T09:46:00", 100.05, 100.10, 99.92, 100.04),
+        bar("2026-10-22T09:47:00", 100.04, 100.10, 99.93, 100.06),
+        bar("2026-10-22T09:48:00", 100.06, 100.10, 99.94, 100.05),
+        bar("2026-10-22T09:49:00", 100.05, 100.10, 99.90, 100.05),
+    ])
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:49:00", 100.05, 100.10, 99.90, 100.05),
+        vwap=100.0,
+        ema9=100.0,
+        atr=0.5,
+    )
+    assert asset.state == StrategyState.IN_POSITION
+    assert any("STOP HELD" in m for m in messages)
+
+    # 09:50-09:54: the completed 5-minute candle closes through the stop.
+    seed_bars(engine, [
+        bar("2026-10-22T09:50:00", 100.00, 100.00, 99.80, 99.90),
+        bar("2026-10-22T09:51:00", 99.90, 99.92, 99.78, 99.88),
+        bar("2026-10-22T09:52:00", 99.88, 99.90, 99.76, 99.86),
+        bar("2026-10-22T09:53:00", 99.86, 99.88, 99.75, 99.85),
+        bar("2026-10-22T09:54:00", 99.85, 99.87, 99.74, 99.84),
+    ])
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:54:00", 99.85, 99.87, 99.74, 99.84),
+        vwap=100.0,
+        ema9=99.9,
+        atr=0.5,
+    )
+    assert asset.state == StrategyState.IDLE
+    assert any("STOP_LOSS" in m for m in messages)
+
+
+def test_intrabar_blowthrough_exits_even_when_close_recovers(tmp_path):
+    engine, messages = make_engine(tmp_path)
+    asset = position(engine, long=True)
+
+    seed_bars(engine, [
+        bar("2026-10-22T09:45:00", 100.0, 100.10, 99.90, 100.05),
+        bar("2026-10-22T09:46:00", 100.05, 100.10, 99.92, 100.04),
+        bar("2026-10-22T09:47:00", 100.04, 100.10, 99.93, 100.06),
+        bar("2026-10-22T09:48:00", 100.06, 100.10, 99.94, 100.05),
+    ])
+    # 0.5 x ATR below 99.95 is 99.70; this wick is far deeper, so the backup
+    # invalidation must fire even though the close is back at 100.05.
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:49:00", 100.05, 100.10, 99.40, 100.05),
+        vwap=100.0,
+        ema9=100.0,
+        atr=0.5,
+    )
+    assert asset.state == StrategyState.IDLE
+    assert any("BLOWTHROUGH_STOP" in m for m in messages)
+
+
+def test_loss_lockout_uses_total_pnl_not_just_runner(tmp_path):
+    engine, messages = make_engine(tmp_path)
+    asset = position(engine, long=True)
+    asset.banked_trim_pnl = 200.0
+    asset.contracts_open = 1
+
+    # Runner loses $8, but the trade banked $200 at T1. A trailing-stop exit is
+    # a winner and must not trigger the loss lockout.
+    engine._exit_trade(asset, exit_price=99.90, reason="TRAIL_STOP")
+    assert engine.had_loss_today is False
+
+    # A stop-out with the same total is a failed setup and does lock the day.
+    engine2, _ = make_engine(tmp_path / "two")
+    asset2 = position(engine2, long=True)
+    asset2.banked_trim_pnl = 200.0
+    asset2.contracts_open = 1
+    engine2._exit_trade(asset2, exit_price=99.90, reason="STOP_LOSS")
+    assert engine2.had_loss_today is True
+
+
+def test_indicators_and_five_minute_bars_are_session_isolated(tmp_path):
+    engine, _ = make_engine(tmp_path)
+
+    # Prior session with wildly different prices.
+    engine._append_bar(
+        "QQQ",
+        _normalize_bar(bar("2026-10-21T10:00:00", 50.0, 60.0, 40.0, 55.0)),
+    )
+    # Current session.
+    for i in range(6):
+        engine._append_bar(
+            "QQQ",
+            _normalize_bar(
+                bar(
+                    f"2026-10-22T09:3{i}:00",
+                    100.0,
+                    100.4,
+                    99.8,
+                    100.2,
+                )
+            ),
+        )
+
+    session = engine._session_bars("QQQ", pd.Timestamp("2026-10-22 09:36:00"))
+    assert len(session) == 6
+    assert all(ts.date() == datetime.date(2026, 10, 22) for ts in session.index)
+
+    vwap, ema9, atr = engine._compute_indicators(session)
+    assert 99.8 <= vwap <= 100.4
+    assert 99.8 <= ema9 <= 100.4
+    assert atr > 0
+
+
+def test_trade_logger_marks_stopped_out_trade_as_setup_failed(tmp_path):
+    logger = TradeLogger(log_dir=str(tmp_path))
+    entry_time = datetime.datetime(2026, 10, 22, 9, 45, 0)
+    trade_id = logger.start_trade(
+        symbol="QQQ",
+        direction="LONG",
+        contract_symbol="QQQ261022C00500000",
+        contract_type="CALL",
+        setup_type="TYPE_A",
+        entry_time=entry_time,
+        entry_underlying_price=100.0,
+        entry_option_price=2.0,
+        initial_contracts=2,
+        entry_reason="test",
+        retest_level=99.95,
+        stop_price=99.95,
+        target_t1=101.0,
+        target_t2=102.0,
+        initial_stop_price=99.90,
+    )
+
+    # Net positive because of a trim, but the runner was stopped out.
+    logger.record_trim(
+        trade_id=trade_id,
+        trim_time=entry_time + datetime.timedelta(minutes=10),
+        trim_underlying_price=101.0,
+        trim_option_price=3.0,
+        trim_qty=1,
+        trim_reason="T1",
+        banked_trim_pnl=100.0,
+    )
+    logger.close_trade(
+        trade_id=trade_id,
+        exit_time=entry_time + datetime.timedelta(minutes=15),
+        exit_underlying_price=99.9,
+        exit_option_price=1.9,
+        exit_reason="STOP_LOSS",
+        detailed_exit_reason="5m close through stop",
+        runner_pnl=-10.0,
+        remaining_qty=1,
+    )
+
+    trade = logger.trades[trade_id]
+    assert trade.result == "WIN"
+    assert trade.setup_failed is True
+    assert trade.initial_stop_price == 99.90
+    assert trade.r_multiple != 0.0
+
+
+def test_end_to_end_confirmation_retest_entry_t1_and_trail(tmp_path):
+    """Drive completed 1-minute bars through the whole state machine.
+
+    This is the regression guard for the live path itself: 5-minute close
+    confirmation, wick retest entry, T1 trim on the bar extreme, and the runner
+    exit. Unit tests cover the individual rules; this covers their wiring.
+    """
+    engine, messages = make_engine(tmp_path)
+
+    bars = long_setup_bars() + [
+        # T1 (session HOD 101.20) is tagged intrabar; close is lower.
+        bar("2026-10-22T09:36:00", 100.5, 101.25, 100.40, 101.0),
+        # Runner closes below the breakeven stop -> trail exit.
+        bar("2026-10-22T09:37:00", 101.0, 101.1, 100.35, 100.4),
+    ]
+    for b in bars:
+        engine.on_new_bar("QQQ", b)
+
+    asset = engine.assets["QQQ"]
+    assert any("ARMED LONG" in m for m in messages)
+    assert any("ENTRY TRIGGERED" in m for m in messages)
+    assert any("T1 HIT" in m for m in messages)
+    assert any("TRAIL_STOP" in m for m in messages)
+    assert asset.state == StrategyState.IDLE
+    assert asset.daily_trade_count == 1
+
+    trades = list(engine.trade_logger.trades.values())
+    assert len(trades) == 1
+    trade = trades[0]
+    assert trade.direction == "LONG"
+    assert trade.retest_level == pytest.approx(100.0)
+    assert trade.initial_stop_price == pytest.approx(99.95)
+    assert trade.target_t1 == pytest.approx(101.20)
+    assert trade.trimmed is True
+    assert trade.trim_underlying_price == pytest.approx(101.20)
+    assert trade.exit_reason == "TRAIL_STOP"
+    assert trade.result == "WIN"
+    assert trade.setup_failed is False
+
+
+def test_end_to_end_five_minute_close_stop_locks_out_the_day(tmp_path):
+    """A 5m close through the initial stop must exit and lock the day.
+
+    Wicks through the stop do not exit. The completed candle that closes below
+    the stop does, and the resulting stop-out must set the daily loss lockout.
+    """
+    engine, messages = make_engine(tmp_path)
+
+    bars = long_setup_bars() + [
+        # Wicks pierce the 99.95 stop, but every close holds above it.
+        bar("2026-10-22T09:36:00", 100.5, 100.6, 99.90, 100.4),
+        bar("2026-10-22T09:37:00", 100.4, 100.5, 99.92, 100.3),
+        bar("2026-10-22T09:38:00", 100.3, 100.4, 99.91, 100.2),
+        # 09:35-09:40 candle closes at 99.90, through the stop.
+        bar("2026-10-22T09:39:00", 100.2, 100.3, 99.80, 99.90),
+    ]
+    for b in bars:
+        engine.on_new_bar("QQQ", b)
+
+    asset = engine.assets["QQQ"]
+    assert any("STOP_LOSS" in m for m in messages)
+    assert asset.state == StrategyState.IDLE
+    assert engine.had_loss_today is True
+
+    trade = list(engine.trade_logger.trades.values())[0]
+    assert trade.exit_reason == "STOP_LOSS"
+    assert trade.result == "LOSS"
+    assert trade.setup_failed is True
+    assert trade.initial_stop_price == pytest.approx(99.95)
+
+
+def test_cramped_target_logs_once_and_blocks_entry(tmp_path):
+    engine, messages = make_engine(tmp_path)
+    asset = arm_long(engine, level=100.0)
+    # The setup made a shallow push (max extension 100.50) and the retest
+    # closes at 100.30: only $0.20 of room versus the $0.50 required.
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 100.4, 100.5, 99.98, 100.3),
+        vwap=100.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.ARMED_A
+    assert sum("WAITING for room" in m for m in messages) == 1
+
+    # A second cramped bar must not spam the log for the same setup.
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:42:00", 100.3, 100.45, 99.97, 100.25),
+        vwap=100.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.ARMED_A
+    assert sum("WAITING for room" in m for m in messages) == 1
+

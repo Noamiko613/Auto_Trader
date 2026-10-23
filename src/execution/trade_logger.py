@@ -11,7 +11,7 @@ import json
 import csv
 import datetime
 from typing import Dict, List, Optional, Any
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, fields
 
 
 def format_dollar_pnl(val: float) -> str:
@@ -54,6 +54,7 @@ class TradeRecord:
     target_t1: float
     target_t2: float
     capital_invested: float
+    initial_stop_price: float = 0.0  # Original stop before any trailing; used for R-multiple
 
     # Trim Details
     trimmed: bool = False
@@ -77,6 +78,7 @@ class TradeRecord:
     status: str = "OPEN"  # OPEN or CLOSED
     is_winner: bool = False
     result: str = "OPEN"  # WIN, LOSS, BREAKEVEN, OPEN
+    setup_failed: bool = False  # Stopped out / invalidated, even if net PnL > 0
     underlying_points: float = 0.0
     total_net_pnl: float = 0.0
     return_pct: float = 0.0
@@ -109,8 +111,17 @@ class TradeLogger:
             try:
                 with open(self.json_log_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                    valid_fields = {f.name for f in fields(TradeRecord)}
                     for item in data:
-                        trade = TradeRecord(**item)
+                        # Be tolerant of records written by older versions
+                        # (missing or extra keys) so a schema change never
+                        # prevents the journal from loading.
+                        filtered = {k: v for k, v in item.items() if k in valid_fields}
+                        trade = TradeRecord(**filtered)
+                        # Older records predate the initial-stop field; fall
+                        # back to the stored stop so R-multiples stay sane.
+                        if not trade.initial_stop_price:
+                            trade.initial_stop_price = trade.stop_price
                         self.trades[trade.trade_id] = trade
             except Exception as e:
                 print(f"[TradeLogger] Warning loading existing trades: {e}", file=sys.stderr)
@@ -133,9 +144,9 @@ class TradeLogger:
         """Saves all trades to tabular CSV file."""
         fieldnames = [
             "trade_id", "trade_number", "date", "symbol", "direction", "contract_symbol",
-            "setup_type", "status", "result", "entry_time", "entry_underlying_price",
+            "setup_type", "status", "result", "setup_failed", "entry_time", "entry_underlying_price",
             "entry_option_price", "initial_contracts", "capital_invested", "retest_level",
-            "stop_price", "target_t1", "target_t2", "entry_reason", "trimmed", "trim_time",
+            "stop_price", "initial_stop_price", "target_t1", "target_t2", "entry_reason", "trimmed", "trim_time",
             "trim_underlying_price", "trim_option_price", "trim_qty", "banked_trim_pnl",
             "trim_reason", "exit_time", "exit_underlying_price", "exit_option_price",
             "exit_reason", "underlying_points", "runner_pnl", "total_net_pnl",
@@ -213,7 +224,8 @@ class TradeLogger:
         retest_level: float,
         stop_price: float,
         target_t1: float,
-        target_t2: float
+        target_t2: float,
+        initial_stop_price: Optional[float] = None
     ) -> str:
         """
         Logs a new trade entry decision.
@@ -260,6 +272,7 @@ class TradeLogger:
             entry_reason=entry_reason,
             retest_level=round(retest_level, 2),
             stop_price=round(stop_price, 2),
+            initial_stop_price=round(initial_stop_price if initial_stop_price is not None else stop_price, 2),
             target_t1=round(target_t1, 2),
             target_t2=round(target_t2, 2),
             capital_invested=round(capital, 2),
@@ -401,12 +414,25 @@ class TradeLogger:
         else:
             trade.result = "BREAKEVEN"
 
+        # A stop-out means the setup failed, even when a trim left the trade
+        # net positive (e.g. a runner stopped at breakeven after banking T1).
+        trade.setup_failed = str(exit_reason).upper() in {
+            "STOP_LOSS",
+            "BLOWTHROUGH_STOP",
+            "MAX_LOSS_CAP",
+            "5M_CLOSE_STOP",
+        }
+
         trade.status = "CLOSED"
 
-        # R-Multiple estimation (relative to initial stop risk)
-        stop_dist = abs(trade.entry_underlying_price - trade.stop_price)
-        planned_dollar_risk = max(10.0, stop_dist * 100.0 * 0.80 * trade.initial_contracts)
-        trade.r_multiple = round(trade.total_net_pnl / planned_dollar_risk, 2)
+        # R-Multiple estimation — anchored to INITIAL stop risk, not post-trim breakeven stop
+        # FIX #5: Use initial_stop_price (never modified after entry), remove max(10.0,...) floor
+        initial_stop_dist = abs(trade.entry_underlying_price - trade.initial_stop_price)
+        if initial_stop_dist > 0:
+            planned_dollar_risk = initial_stop_dist * 100.0 * 0.80 * trade.initial_contracts
+            trade.r_multiple = round(trade.total_net_pnl / planned_dollar_risk, 2)
+        else:
+            trade.r_multiple = 0.0
 
         exit_event = TradeEvent(
             timestamp=exit_time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -434,6 +460,8 @@ class TradeLogger:
         """Formats a single trade into an organized, human-readable journal block."""
         if trade.status == "OPEN":
             status_tag = "OPEN ⏳"
+        elif trade.result == "WIN" and trade.setup_failed:
+            status_tag = "WIN (SETUP FAILED) ⚠️"
         elif trade.result == "WIN":
             status_tag = "WIN ✅"
         elif trade.result == "LOSS":
@@ -462,7 +490,8 @@ class TradeLogger:
             f"  • Underlying Price:  ${trade.entry_underlying_price:.2f} (Fill)",
             f"  • Option Fill Price: ${trade.entry_option_price:.2f} (${trade.entry_option_price*100:.2f}/contract)",
             f"  • Capital Invested:  ${trade.capital_invested:,.2f} total",
-            f"  • Stop Loss Price:   ${trade.stop_price:.2f}",
+            f"  • Initial Stop:      ${trade.initial_stop_price:.2f} (planning / R basis)",
+            f"  • Current Stop:      ${trade.stop_price:.2f}",
             f"  • Target 1 (50%):    ${trade.target_t1:.2f} (Morning HOD/LOD)",
             f"  • Target 2 (Runner): ${trade.target_t2:.2f} (1.5x Premarket Range Extension)",
             "",
@@ -490,6 +519,7 @@ class TradeLogger:
                 f"  • Reason Details:    {trade.detailed_exit_reason}",
                 f"  • Underlying Exit:   ${trade.exit_underlying_price:.2f} (Move: {trade.underlying_points:+.2f} pts)",
                 f"  • Option Exit Price: ${trade.exit_option_price:.2f}",
+                f"  • Setup Failed:      {'YES' if trade.setup_failed else 'NO'}",
                 f"  • Hold Duration:     {trade.hold_duration_minutes:.1f} minutes",
                 f"  • Banked Trim P&L:   {format_dollar_pnl(trade.banked_trim_pnl)}",
                 f"  • Runner P&L:        {format_dollar_pnl(trade.runner_pnl)}",
