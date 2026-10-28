@@ -112,7 +112,17 @@ Use `pytest tests -q` unless the data is present.
 ## Current work state
 
 - Branch: `feature/profitability-fixes`
-- Commit: `8d1f185 feat(execution): add real risk sizing, cost filters, and MFE/MAE tracking`
+- Commit: `0566150 fix(daemon): log running config and prevent duplicate instances`
+- Every daemon start writes a `STARTUP code=<git> ...` line to
+  `logs/live_trader.log` with the checked-out commit and the active risk,
+  target, filter, and option-cost settings. After any deploy, confirm that line
+  before trusting the run.
+- `run_live_trader.py` holds `logs/trader.lock` for the life of the process; a
+  second daemon exits instead of submitting duplicate orders. The OS releases
+  the lock on crash or force-kill.
+- A long-running daemon does not reload code. The Oct 28 live process had been
+  started on Oct 23 and therefore never loaded the profitability package from
+  `8d1f185`; the restart at 12:19 ET is the first run of the new rules.
 - The live launcher (`run_live_trader.py`) opts into the profitability package:
   `risk_budget=200`, `max_contracts=3`, `entry_start=09:45`, `min_t1_r=1.5`,
   trim `1/3`, T2 `2R–3R`, relative volume `1.5x`, rejection candle on, index
@@ -142,4 +152,7 @@ Use `pytest tests -q` unless the data is present.
   with current-session bars.
 - Prefer completed bars and explicit timestamps over "latest" lookups.
 - When behavior changes, add a regression test that fails on the old behavior.
+- After changing execution code, restart the daemon and verify the `STARTUP`
+  line's commit hash and config. Editing files does not update a running Python
+  process.
 - Do not commit `to_do.md` or generated logs unless the user asks.
