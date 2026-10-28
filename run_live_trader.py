@@ -29,6 +29,7 @@ from src.data_feed.alpaca_feed import get_alpaca_clients, is_alpaca_configured
 ET_TZ = ZoneInfo("America/New_York")
 SESSION_START = datetime.time(4, 0)   # extended-hours level formation
 RTH_OPEN = datetime.time(9, 30)
+RTH_CLOSE = datetime.time(16, 0)
 
 # Global flag for clean exit
 RUNNING = True
@@ -91,6 +92,47 @@ def fetch_bars(
     return result
 
 
+def previous_trading_day(day: datetime.date) -> datetime.date:
+    """Previous weekday. Market holidays are handled by the empty-bar retry."""
+    prev = day - datetime.timedelta(days=1)
+    while prev.weekday() >= 5:
+        prev -= datetime.timedelta(days=1)
+    return prev
+
+
+def seed_prior_atr(
+    engine: LiveTradingEngine,
+    stock_client,
+    symbol: str,
+    current_date: datetime.date,
+    log,
+) -> None:
+    """Seed the volatility unit from the last session that produced bars.
+
+    VWAP/EMA stay current-session only. ATR is the one indicator that is
+    deliberately seeded so the 09:45 entry does not size against the opening
+    candle's range.
+    """
+    day = current_date
+    for _ in range(3):
+        day = previous_trading_day(day)
+        start = datetime.datetime.combine(day, RTH_OPEN, tzinfo=ET_TZ)
+        end = datetime.datetime.combine(day, RTH_CLOSE, tzinfo=ET_TZ)
+        try:
+            bars = fetch_bars(stock_client, symbol, start, end)
+        except Exception as e:
+            log(f"[{symbol}] ATR seed fetch failed for {day}: {e}")
+            return
+        if bars:
+            engine.seed_atr(symbol, bars)
+            log(
+                f"[{symbol}] Seeded ATR from {day} "
+                f"({len(bars)} 1m bars, {len(engine.atr_history.get(symbol, []))} 5m TRs)"
+            )
+            return
+    log(f"[{symbol}] No prior-session bars found for ATR seed; using session ATR.")
+
+
 def seed_session(
     engine: LiveTradingEngine,
     stock_client,
@@ -114,6 +156,7 @@ def seed_session(
 
     for symbol in symbols:
         try:
+            seed_prior_atr(engine, stock_client, symbol, current_et.date(), log)
             engine.bootstrap_premarket(symbol, stock_client, current_et.date())
             bars = fetch_bars(stock_client, symbol, start, current_et)
             seeded = 0
@@ -146,6 +189,20 @@ def run_trader(
     paper: bool = True,
     dry_run: bool = False,
     log_file: str = "logs/live_trader.log",
+    risk_budget: float = 200.0,
+    max_contracts: int = 3,
+    entry_start: datetime.time = datetime.time(9, 45),
+    min_t1_r: float = 1.5,
+    trim_fraction: float = 1.0 / 3.0,
+    t2_min_r: float = 2.0,
+    t2_max_r: float = 3.0,
+    min_relative_volume: float = 1.5,
+    max_entry_distance_atr: float = 0.5,
+    require_rejection_candle: bool = True,
+    require_index_trend: bool = True,
+    max_option_spread: float = 0.15,
+    max_option_spread_pct: float = 0.0075,
+    min_option_open_interest: int = 100,
 ):
     global RUNNING
 
@@ -163,8 +220,19 @@ def run_trader(
     print("=" * 75)
     print(f"Mode:          {'DRY RUN (Simulated)' if dry_run else ('ALPACA PAPER TRADING' if paper else 'LIVE BROKER')}")
     print(f"Symbols:       {symbols}")
-    print(f"Contract Mode: {contract_mode.upper()} (Deep ITM Delta ~0.80)")
+    if contract_mode.lower() == "itm":
+        mode_detail = "Deep ITM, delta ~0.80"
+    elif contract_mode.lower() == "stock":
+        mode_detail = "1DTE ATM options proxy (not shares)"
+    else:
+        mode_detail = "ATM options"
+    print(f"Contract Mode: {contract_mode.upper()} ({mode_detail})")
     print(f"Poll Interval: {poll_interval}s")
+    print(f"Entry Window:  {entry_start.strftime('%H:%M')}–11:00 ET")
+    print(f"Risk Budget:   ${risk_budget:,.0f}/trade | Max Contracts: {max_contracts}")
+    print(f"Targets:       T1 >= {min_t1_r:.1f}R | T2 {t2_min_r:.1f}–{t2_max_r:.1f}R | Trim {trim_fraction*100:.0f}%")
+    print(f"Filters:       RelVol {min_relative_volume:.1f}x | Rejection candle {require_rejection_candle} | Index trend {require_index_trend}")
+    print(f"Option Costs:  max spread ${max_option_spread:.2f} / {max_option_spread_pct*100:.2f}% | min OI {min_option_open_interest}")
     print(f"Log Output:    {log_file}")
     print(f"Trade Journal: logs/trade_log.txt (JSON: logs/trades.json)")
     print("=" * 75 + "\n")
@@ -175,7 +243,16 @@ def run_trader(
         return
 
     # Initialize Engine & Clients
-    executor = AlpacaOptionsExecutor(paper=paper) if not dry_run else None
+    executor = (
+        AlpacaOptionsExecutor(
+            paper=paper,
+            max_option_spread=max_option_spread,
+            max_option_spread_pct=max_option_spread_pct,
+            min_option_open_interest=min_option_open_interest,
+        )
+        if not dry_run
+        else None
+    )
     stock_client, _ = get_alpaca_clients() if not dry_run else (None, None)
 
     if executor:
@@ -192,6 +269,20 @@ def run_trader(
         dry_run=dry_run,
         log_callback=log,
         stock_client=stock_client,
+        risk_budget=risk_budget,
+        max_contracts=max_contracts,
+        entry_start_time=entry_start,
+        min_t1_r=min_t1_r,
+        t1_trim_fraction=trim_fraction,
+        t2_min_r=t2_min_r,
+        t2_max_r=t2_max_r,
+        require_rejection_candle=require_rejection_candle,
+        min_relative_volume=min_relative_volume,
+        max_entry_distance_atr=max_entry_distance_atr,
+        require_index_trend=require_index_trend,
+        max_option_spread=max_option_spread,
+        max_option_spread_pct=max_option_spread_pct,
+        min_option_open_interest=min_option_open_interest,
     )
 
     # Reconcile positions left open by a previous process before seeding so
@@ -288,13 +379,32 @@ if __name__ == "__main__":
         default=["QQQ", "AMD", "AAPL", "SPY", "TSLA", "NVDA", "GOOGL", "AMZN", "META", "ORCL", "MSFT"],
         help="Symbols to trade (default: original multi-asset list)",
     )
-    parser.add_argument("--mode", type=str, default="itm", choices=["itm", "1dte", "stock"], help="Contract mode")
+    parser.add_argument("--mode", type=str, default="itm", choices=["itm", "0dte", "1dte", "stock"], help="Contract mode")
     parser.add_argument("--poll-interval", type=int, default=15, help="Poll interval in seconds")
     parser.add_argument("--dry-run", action="store_true", help="Simulate signals without placing real broker orders")
     parser.add_argument("--live", dest="paper", action="store_false", default=True, help="Trade on live funded account (Default: Paper)")
     parser.add_argument("--log", type=str, default="logs/live_trader.log", help="Log file path")
+    parser.add_argument("--risk-budget", type=float, default=200.0, help="Dollar risk budget per trade (default: 200)")
+    parser.add_argument("--max-contracts", type=int, default=3, help="Hard cap on contracts per trade (default: 3)")
+    parser.add_argument("--entry-start", type=str, default="09:45", help="Earliest entry time ET, HH:MM (default: 09:45)")
+    parser.add_argument("--min-t1-r", type=float, default=1.5, help="Skip setups whose T1 is closer than this many R (default: 1.5)")
+    parser.add_argument("--trim-fraction", type=float, default=1.0 / 3.0, help="Fraction trimmed at T1 (default: 1/3)")
+    parser.add_argument("--t2-min-r", type=float, default=2.0, help="Minimum T2 distance in R (default: 2.0)")
+    parser.add_argument("--t2-max-r", type=float, default=3.0, help="Maximum T2 distance in R (default: 3.0)")
+    parser.add_argument("--min-rel-volume", type=float, default=1.5, help="Confirmation relative-volume minimum (default: 1.5)")
+    parser.add_argument("--max-entry-distance-atr", type=float, default=0.5, help="Do not chase beyond this many ATR from the level (default: 0.5)")
+    parser.add_argument("--no-rejection-candle", dest="require_rejection_candle", action="store_false", default=True, help="Disable the close-in-third candle quality filter")
+    parser.add_argument("--no-index-trend", dest="require_index_trend", action="store_false", default=True, help="Disable the QQQ/SPY trend filter")
+    parser.add_argument("--max-option-spread", type=float, default=0.15, help="Max absolute option bid/ask spread in dollars (default: 0.15)")
+    parser.add_argument("--max-option-spread-pct", type=float, default=0.0075, help="Max option spread as a fraction of mid (default: 0.0075 = 0.75%%)")
+    parser.add_argument("--min-option-oi", type=int, default=100, help="Minimum option open interest (default: 100)")
 
     args = parser.parse_args()
+
+    try:
+        entry_start = datetime.datetime.strptime(args.entry_start, "%H:%M").time()
+    except ValueError:
+        parser.error("--entry-start must be HH:MM, e.g. 09:45")
 
     run_trader(
         symbols=args.symbols,
@@ -303,4 +413,18 @@ if __name__ == "__main__":
         paper=args.paper,
         dry_run=args.dry_run,
         log_file=args.log,
+        risk_budget=args.risk_budget,
+        max_contracts=args.max_contracts,
+        entry_start=entry_start,
+        min_t1_r=args.min_t1_r,
+        trim_fraction=args.trim_fraction,
+        t2_min_r=args.t2_min_r,
+        t2_max_r=args.t2_max_r,
+        min_relative_volume=args.min_rel_volume,
+        max_entry_distance_atr=args.max_entry_distance_atr,
+        require_rejection_candle=args.require_rejection_candle,
+        require_index_trend=args.require_index_trend,
+        max_option_spread=args.max_option_spread,
+        max_option_spread_pct=args.max_option_spread_pct,
+        min_option_open_interest=args.min_option_oi,
     )

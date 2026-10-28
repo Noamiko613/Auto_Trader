@@ -13,12 +13,14 @@ import datetime
 
 import pandas as pd
 import pytest
+from types import SimpleNamespace
 
 from src.execution.live_engine import (
     LiveTradingEngine,
     _normalize_bar,
     STOP_BUFFER,
 )
+from src.execution.alpaca_executor import AlpacaOptionsExecutor
 from src.execution.trade_logger import TradeLogger
 from src.strategy.state_machine import StrategyState, SetupType, TradeDirection
 
@@ -442,3 +444,394 @@ def test_cramped_target_logs_once_and_blocks_entry(tmp_path):
     assert asset.state == StrategyState.ARMED_A
     assert sum("WAITING for room" in m for m in messages) == 1
 
+
+
+# --- Profitability package regressions ---
+
+
+def test_risk_based_sizing_and_hard_stop(tmp_path):
+    """R is a real dollar risk unit; sizing and the hard stop must use it."""
+    messages = []
+    engine = LiveTradingEngine(
+        symbols=["QQQ"],
+        dry_run=True,
+        risk_budget=200.0,
+        max_contracts=5,
+        min_t1_r=1.5,
+        entry_start_time=datetime.time(9, 35),
+        log_callback=messages.append,
+    )
+    engine.trade_logger = TradeLogger(log_dir=str(tmp_path))
+
+    asset = arm_long(engine, level=100.0)
+    asset.max_extension = 101.1
+    asset.pmh, asset.pml = 100.0, 99.0
+
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 100.0, 101.0, 99.98, 100.15),
+        vwap=100.0,
+        atr=1.0,
+    )
+
+    assert asset.state == StrategyState.IN_POSITION
+    # R = max(0.5*ATR, |fill - thesis stop| + 0.25, 0.20)
+    #   = max(0.50, 0.20 + 0.25, 0.20) = 0.50
+    assert asset.initial_risk_points == pytest.approx(0.50)
+    assert asset.hard_stop_price == pytest.approx(99.65)
+    # qty = floor(200 / (0.50 * 100 * 0.80)) = 5
+    assert asset.contracts_open == 5
+    assert asset.planned_risk_dollars == pytest.approx(200.0)
+
+    trade = engine.trade_logger.trades[asset.trade_id]
+    assert trade.initial_risk_points == pytest.approx(0.50)
+    assert trade.hard_stop_price == pytest.approx(99.65)
+    assert trade.planned_risk_dollars == pytest.approx(200.0)
+
+
+def test_skinny_retest_close_is_rejected(tmp_path):
+    """A 3-cent close beyond the level is noise, not a rejection."""
+    engine, messages = make_engine(tmp_path)
+    asset = arm_long(engine, level=100.0)
+    asset.max_extension = 100.9
+
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 100.0, 100.2, 99.98, 100.03),
+        vwap=100.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.ARMED_A
+    assert any("WEAK RETEST" in m for m in messages)
+
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:42:00", 100.05, 100.35, 99.98, 100.25),
+        vwap=100.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IN_POSITION
+
+
+def test_rejection_candle_quality_filter(tmp_path):
+    """The retest close must be in the upper/lower third when enabled."""
+    engine, messages = make_engine(tmp_path)
+    engine.require_rejection_candle = True
+    asset = arm_long(engine, level=100.0)
+    asset.max_extension = 100.9
+
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 100.2, 100.4, 99.95, 100.12),
+        vwap=100.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.ARMED_A
+    assert any("WEAK RETEST" in m for m in messages)
+
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:42:00", 100.2, 100.4, 99.95, 100.35),
+        vwap=100.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IN_POSITION
+
+
+def _volume_bars(last_bucket_volume: float):
+    bars = []
+    start = datetime.datetime(2026, 10, 22, 9, 30)
+    for i in range(30):
+        ts = start + datetime.timedelta(minutes=i)
+        vol = last_bucket_volume if i >= 25 else 5000.0
+        bars.append(bar(ts.isoformat(), 100.0, 100.1, 99.9, 100.0, v=vol))
+    return bars
+
+
+def test_relative_volume_filter_blocks_low_volume_confirmation(tmp_path):
+    low_engine, low_msgs = make_engine(tmp_path)
+    seed_bars(low_engine, _volume_bars(5000.0))
+    low_asset = low_engine.assets["QQQ"]
+    low_asset.current_date = datetime.date(2026, 10, 22)
+    low_asset.pmh, low_asset.pml = 99.0, 98.0
+    low_engine.min_relative_volume = 2.0
+
+    bar5 = {
+        "timestamp": pd.Timestamp("2026-10-22 09:59:00"),
+        "open": 100.0,
+        "high": 100.1,
+        "low": 99.9,
+        "close": 100.0,
+        "volume": 5000.0,
+    }
+    low_engine._check_confirmation(
+        low_asset,
+        bar5,
+        vwap=99.0,
+        ema9=99.0,
+        atr=1.0,
+        bar_time=pd.Timestamp("2026-10-22 09:59:00"),
+    )
+    assert low_asset.state == StrategyState.IDLE
+    assert any("CONFIRMATION SKIPPED" in m for m in low_msgs)
+
+    high_engine, _ = make_engine(tmp_path)
+    seed_bars(high_engine, _volume_bars(15000.0))
+    high_asset = high_engine.assets["QQQ"]
+    high_asset.current_date = datetime.date(2026, 10, 22)
+    high_asset.pmh, high_asset.pml = 99.0, 98.0
+    high_engine.min_relative_volume = 2.0
+
+    high_engine._check_confirmation(
+        high_asset,
+        bar5,
+        vwap=99.0,
+        ema9=99.0,
+        atr=1.0,
+        bar_time=pd.Timestamp("2026-10-22 09:59:00"),
+    )
+    assert high_asset.state in (StrategyState.ARMED_A, StrategyState.ARMED_B)
+
+
+def test_hard_stop_caps_loss_before_t1(tmp_path):
+    engine, messages = make_engine(tmp_path)
+    asset = position(engine, long=True)
+    asset.hard_stop_price = 99.70
+    asset.initial_risk_points = 0.30
+    asset.planned_risk_dollars = 48.0
+
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:46:00", 100.0, 100.1, 99.65, 99.80),
+        vwap=100.0,
+        ema9=100.0,
+        atr=1.0,
+    )
+
+    assert asset.state == StrategyState.IDLE
+    assert any("HARD_STOP" in m for m in messages)
+
+
+def test_planned_risk_drives_r_multiple(tmp_path):
+    """A hard-stop loss must be about -1R, not the old fictional -18R."""
+    engine = LiveTradingEngine(
+        symbols=["QQQ"],
+        dry_run=True,
+        risk_budget=200.0,
+        max_contracts=5,
+        min_t1_r=1.5,
+        entry_start_time=datetime.time(9, 35),
+        log_callback=lambda m: None,
+    )
+    engine.trade_logger = TradeLogger(log_dir=str(tmp_path))
+
+    asset = arm_long(engine, level=100.0)
+    asset.max_extension = 101.1
+    asset.pmh, asset.pml = 100.0, 99.0
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 100.0, 101.0, 99.98, 100.15),
+        vwap=100.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IN_POSITION
+    trade_id = asset.trade_id
+
+    engine._exit_trade(
+        asset,
+        exit_price=99.65,
+        reason="HARD_STOP",
+        bar_time=datetime.datetime(2026, 10, 22, 9, 46, 0),
+    )
+
+    trade = engine.trade_logger.trades[trade_id]
+    assert trade.planned_risk_dollars == pytest.approx(200.0)
+    assert trade.exit_reason == "HARD_STOP"
+    assert trade.setup_failed is True
+    assert trade.r_multiple == pytest.approx(-1.0, abs=0.02)
+
+
+def test_atr_seed_replaces_opening_range(tmp_path):
+    engine, _ = make_engine(tmp_path)
+    prior = []
+    start = datetime.datetime(2026, 10, 21, 9, 30)
+    for i in range(30):
+        ts = start + datetime.timedelta(minutes=i)
+        prior.append(bar(ts.isoformat(), 100.0, 100.25, 99.75, 100.0))
+    engine.seed_atr("QQQ", prior)
+
+    session = pd.DataFrame(
+        [
+            {"open": 100.0, "high": 101.5, "low": 98.5, "close": 100.0, "volume": 1000.0}
+            for _ in range(5)
+        ],
+        index=pd.date_range("2026-10-22 09:30", periods=5, freq="1min"),
+    )
+    atr = engine._compute_indicators(session, symbol="QQQ")[2]
+    assert 0.4 < atr < 1.5
+
+    fresh, _ = make_engine(tmp_path)
+    raw_atr = fresh._compute_indicators(session, symbol="QQQ")[2]
+    assert raw_atr > 2.5
+
+
+def test_entry_window_start_blocks_early_entries(tmp_path):
+    early, _ = make_engine(tmp_path)
+    early.entry_start_time = datetime.time(9, 45)
+    for b in long_setup_bars():
+        early.on_new_bar("QQQ", b)
+    assert early.assets["QQQ"].state == StrategyState.IDLE
+
+    late, _ = make_engine(tmp_path)
+    late.entry_start_time = datetime.time(9, 35)
+    for b in long_setup_bars():
+        late.on_new_bar("QQQ", b)
+    assert late.assets["QQQ"].state in (
+        StrategyState.ARMED_A,
+        StrategyState.ARMED_B,
+        StrategyState.IN_POSITION,
+    )
+
+
+def test_index_trend_filter_blocks_countertrend_long(tmp_path):
+    messages = []
+    engine = LiveTradingEngine(
+        symbols=["QQQ", "MSFT"],
+        dry_run=True,
+        require_index_trend=True,
+        log_callback=messages.append,
+    )
+    engine.trade_logger = TradeLogger(log_dir=str(tmp_path))
+
+    start = datetime.datetime(2026, 10, 22, 9, 30)
+    for i in range(10):
+        price = 100.0 - i * 0.1
+        engine._append_bar(
+            "QQQ",
+            _normalize_bar(
+                bar(
+                    (start + datetime.timedelta(minutes=i)).isoformat(),
+                    price,
+                    price + 0.05,
+                    price - 0.15,
+                    price - 0.05,
+                )
+            ),
+        )
+    engine.assets["QQQ"].current_date = datetime.date(2026, 10, 22)
+
+    msft = engine.assets["MSFT"]
+    msft.current_date = datetime.date(2026, 10, 22)
+    msft.pmh, msft.pml = 100.0, 99.0
+    msft.state = StrategyState.IDLE
+
+    engine._check_confirmation(
+        msft,
+        {
+            "timestamp": pd.Timestamp("2026-10-22 09:39:00"),
+            "open": 100.5,
+            "high": 101.1,
+            "low": 100.4,
+            "close": 101.0,
+            "volume": 1000.0,
+        },
+        vwap=100.0,
+        ema9=100.0,
+        atr=1.0,
+        bar_time=pd.Timestamp("2026-10-22 09:39:00"),
+    )
+
+    assert msft.state == StrategyState.IDLE
+    assert any("QQQ/SPY trend is bearish" in m for m in messages)
+
+
+class _FakeTradingClient:
+    def __init__(self):
+        self.requests = []
+        self.last_qty = 0
+
+    def get_account(self):
+        return SimpleNamespace(options_buying_power="10000", cash="10000")
+
+    def submit_order(self, req):
+        self.requests.append(req)
+        self.last_qty = int(req.qty)
+        return SimpleNamespace(id="order-1", status="accepted")
+
+    def get_order_by_id(self, order_id):
+        return SimpleNamespace(
+            id=order_id,
+            status="filled",
+            filled_avg_price="1.05",
+            filled_qty=str(self.last_qty),
+            filled_at=None,
+        )
+
+    def cancel_order_by_id(self, order_id):
+        return None
+
+
+class _FakeOptionDataClient:
+    def get_option_latest_quote(self, req):
+        symbols = req.symbol_or_symbols
+        if isinstance(symbols, str):
+            symbols = [symbols]
+        return {
+            s: SimpleNamespace(
+                bid_price=1.00, ask_price=1.10, bid_size=20, ask_size=20
+            )
+            for s in symbols
+        }
+
+
+def test_executor_uses_limit_orders_at_the_quote():
+    executor = AlpacaOptionsExecutor.__new__(AlpacaOptionsExecutor)
+    executor.paper = True
+    executor.trading_client = _FakeTradingClient()
+    executor.option_data_client = _FakeOptionDataClient()
+    executor.max_option_spread = 0.25
+    executor.max_option_spread_pct = 0.03
+    executor.min_option_open_interest = 100
+
+    buy = executor.buy_to_open("QQQ_C_SIM", qty=2)
+    assert buy["success"] is True
+    assert buy["filled_qty"] == 2
+    assert buy["order_type"] == "LIMIT"
+    assert buy["limit_price"] == pytest.approx(1.10)
+    first_req = executor.trading_client.requests[0]
+    assert getattr(first_req, "limit_price", None) == pytest.approx(1.10)
+
+    sell = executor.sell_to_close("QQQ_C_SIM", qty=1, reason="T1")
+    assert sell["success"] is True
+    assert sell["order_type"] == "LIMIT"
+    assert sell["limit_price"] == pytest.approx(1.00)
+
+
+def test_oversized_risk_unit_skips_entry(tmp_path):
+    """If one contract would exceed the risk budget, do not take the trade."""
+    messages = []
+    engine = LiveTradingEngine(
+        symbols=["QQQ"],
+        dry_run=True,
+        risk_budget=50.0,
+        max_contracts=3,
+        min_t1_r=1.5,
+        entry_start_time=datetime.time(9, 35),
+        log_callback=messages.append,
+    )
+    engine.trade_logger = TradeLogger(log_dir=str(tmp_path))
+
+    asset = arm_long(engine, level=100.0)
+    asset.max_extension = 101.8
+    asset.pmh, asset.pml = 100.0, 99.0
+
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 100.05, 100.4, 99.98, 100.25),
+        vwap=100.0,
+        atr=2.0,
+    )
+
+    assert asset.state == StrategyState.IDLE
+    assert asset.trade_id is None
+    assert any("NO SIZE" in m for m in messages)

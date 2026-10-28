@@ -49,6 +49,27 @@ TRAIL_BUFFER = 0.03             # buffer beyond the prior 5-minute low/high
 EMA_TRAIL_BUFFER = 0.08         # 9-EMA trail buffer
 MIN_ATR = 0.35
 
+# ─── Profitability package (feature/profitability-fixes) ───
+# The original stop was a thesis stop. It did not cap realised risk: a 5m close
+# through the level, a gap, or a wide option spread could turn a $0.10 stop into
+# a 1.20-point loss. These constants add a real risk unit and the filters that
+# were validated against the 10-trade journal.
+REJECTION_BUFFER_ATR = 0.10      # retest close must clear the level by this much
+REJECTION_CLOSE_FRACTION = 0.66  # close in the top/bottom third of the retest candle
+MAX_RETEST_RANGE_ATR = 1.5       # reject a retest candle wider than this
+MIN_RELATIVE_VOLUME = 1.5        # confirmation 5m volume vs 20-bar average
+MAX_ENTRY_DISTANCE_ATR = 0.50    # do not chase a close this far beyond the level
+HARD_STOP_ATR = 0.50             # real risk unit: 0.5 x ATR from entry
+HARD_STOP_WICK_BUFFER = 0.25     # keep the 1R stop beyond the thesis stop
+MIN_RISK_POINTS = 0.20           # never size against a sub-noise risk unit
+MAX_ATR_PCT = 0.03               # cap opening-range ATR outliers (3% of price)
+MIN_T1_R = 1.5                   # skip a setup whose T1 is closer than this
+T2_MIN_R = 2.0                   # never put T2 closer than 2R
+T2_MAX_R = 3.0                   # cap an over-extended PM-range T2 at 3R
+T1_TRIM_FRACTION = 1.0 / 3.0     # keep 2/3 of the position for the runner
+OPTION_DELTA_ITM = 0.80          # conservative delta for deep-ITM contracts
+OPTION_DELTA_ATM = 0.55          # conservative delta for ATM contracts
+
 
 def _normalize_timestamp(value) -> pd.Timestamp:
     """Return a tz-naive America/New_York timestamp."""
@@ -114,6 +135,10 @@ class AssetState:
     last_5m_ts: Optional[pd.Timestamp] = None
     last_stop_hold_ts: Optional[pd.Timestamp] = None
     room_gate_warned: bool = False
+    weak_retest_warned: bool = False
+    chase_warned: bool = False
+    index_trend_warned: bool = False
+    confirmation_rel_volume: float = 0.0
 
     # Position tracking
     contract_symbol: Optional[str] = None
@@ -128,6 +153,15 @@ class AssetState:
     target_t2: float = 0.0
     stop_price: float = 0.0
     initial_stop_price: float = 0.0
+    initial_risk_points: float = 0.0
+    hard_stop_price: float = 0.0
+    planned_risk_dollars: float = 0.0
+    entry_retest_high: float = 0.0
+    entry_retest_low: float = 0.0
+    mfe_points: float = 0.0
+    mae_points: float = 0.0
+    mfe_option_price: float = 0.0
+    mae_option_price: float = 0.0
     trade_id: Optional[str] = None
     entry_reason_desc: str = ""
     banked_trim_pnl: float = 0.0
@@ -156,6 +190,21 @@ class LiveTradingEngine:
         contracts: int = 2,
         log_callback=None,
         stock_client=None,
+        risk_budget: float = 0.0,
+        max_contracts: int = 3,
+        entry_start_time: datetime.time = datetime.time(9, 35),
+        min_t1_r: float = 0.0,
+        t1_trim_fraction: float = 0.5,
+        t2_min_r: float = 0.0,
+        t2_max_r: float = 0.0,
+        hard_stop_atr: float = HARD_STOP_ATR,
+        require_rejection_candle: bool = False,
+        min_relative_volume: float = 0.0,
+        max_entry_distance_atr: float = 0.0,
+        require_index_trend: bool = False,
+        max_option_spread: float = 0.15,
+        max_option_spread_pct: float = 0.0075,
+        min_option_open_interest: int = 100,
     ):
         self.symbols = symbols or ["QQQ", "SPY"]
         self.contract_mode = contract_mode
@@ -165,7 +214,39 @@ class LiveTradingEngine:
         self.log_callback = log_callback or self._default_log
         self.stock_client = stock_client
 
-        self.executor = AlpacaOptionsExecutor(paper=paper) if not dry_run else None
+        # Risk / profitability controls. Defaults preserve the original
+        # behaviour for unit tests; run_live_trader.py opts into the full
+        # package explicitly.
+        self.risk_budget = float(risk_budget)
+        self.max_contracts = max(1, int(max_contracts))
+        self.entry_start_time = entry_start_time
+        self.min_t1_r = float(min_t1_r)
+        self.t1_trim_fraction = min(0.9, max(0.1, float(t1_trim_fraction)))
+        self.t2_min_r = float(t2_min_r)
+        self.t2_max_r = float(t2_max_r)
+        self.hard_stop_atr = max(0.0, float(hard_stop_atr))
+        self.require_rejection_candle = bool(require_rejection_candle)
+        self.min_relative_volume = float(min_relative_volume)
+        self.max_entry_distance_atr = float(max_entry_distance_atr)
+        self.require_index_trend = bool(require_index_trend)
+        self.max_option_spread = float(max_option_spread)
+        self.max_option_spread_pct = float(max_option_spread_pct)
+        self.min_option_open_interest = int(min_option_open_interest)
+
+        # ATR is the one indicator that may be seeded from the prior session.
+        # VWAP/EMA remain strictly session-isolated in _session_bars().
+        self.atr_history: Dict[str, List[float]] = {s: [] for s in self.symbols}
+
+        self.executor = (
+            AlpacaOptionsExecutor(
+                paper=paper,
+                max_option_spread=self.max_option_spread,
+                max_option_spread_pct=self.max_option_spread_pct,
+                min_option_open_interest=self.min_option_open_interest,
+            )
+            if not dry_run
+            else None
+        )
         self.trade_logger = TradeLogger(log_dir="logs")
 
         # Global daily discipline state
@@ -362,8 +443,14 @@ class LiveTradingEngine:
             "volume": float(row["volume"]),
         }
 
-    def _compute_indicators(self, session_1m: pd.DataFrame):
-        """Compute session VWAP, 9 EMA, and 5-minute ATR from the current day."""
+    def _compute_indicators(self, session_1m: pd.DataFrame, symbol: Optional[str] = None):
+        """Compute session VWAP, 9 EMA, and 5-minute ATR.
+
+        VWAP and EMA are always current-session only. ATR combines the current
+        session's completed 5-minute true ranges with a prior-session seed (see
+        ``seed_atr``) so the first trades of the day do not use the opening
+        candle's range as a fake ATR(14).
+        """
         if session_1m is None or len(session_1m) < 5:
             return None
 
@@ -375,6 +462,7 @@ class LiveTradingEngine:
         ema9_val = float(session_1m["close"].ewm(span=9, adjust=False).mean().iloc[-1])
 
         bars5 = self._resample_5m(session_1m)
+        current_trs: List[float] = []
         if len(bars5) >= 2:
             prev_close = bars5["close"].shift(1)
             tr = pd.concat(
@@ -385,16 +473,130 @@ class LiveTradingEngine:
                 ],
                 axis=1,
             ).max(axis=1)
-            atr = float(tr.rolling(14, min_periods=1).mean().iloc[-1])
+            current_trs = [float(v) for v in tr.dropna().tolist()]
         elif len(bars5) == 1:
-            atr = float(bars5["high"].iloc[-1] - bars5["low"].iloc[-1])
+            current_trs = [float(bars5["high"].iloc[-1] - bars5["low"].iloc[-1])]
+
+        if current_trs:
+            seed = self.atr_history.get(symbol, []) if symbol else []
+            combined = (seed + current_trs)[-14:]
+            atr = float(sum(combined) / len(combined))
         else:
             # Fall back to a sqrt(5) expansion of the 1-minute range before the
             # first 5-minute candle completes.
             tr1 = (session_1m["high"] - session_1m["low"]).rolling(14, min_periods=1).mean()
             atr = float(tr1.iloc[-1]) * math.sqrt(5.0)
 
+        # An earnings/news opening candle can produce an ATR that is a large
+        # fraction of price. Cap it so the room gate and blow-through backup
+        # stay on the same scale as normal sessions.
+        last_close = float(session_1m["close"].iloc[-1])
+        if last_close > 0:
+            atr = min(atr, MAX_ATR_PCT * last_close)
+
         return vwap_val, ema9_val, max(atr, MIN_ATR)
+
+    def seed_atr(self, symbol: str, bars: List[Dict[str, Any]]):
+        """Seed ATR from the prior session's completed 5-minute bars.
+
+        This is deliberately separate from ``_session_bars``: the seed is used
+        only for volatility, never for VWAP/EMA or price levels.
+        """
+        if not bars:
+            return
+        df = pd.DataFrame(
+            [
+                {
+                    "open": float(b["open"]),
+                    "high": float(b["high"]),
+                    "low": float(b["low"]),
+                    "close": float(b["close"]),
+                    "volume": float(b.get("volume", 0.0) or 0.0),
+                }
+                for b in bars
+            ],
+            index=pd.DatetimeIndex([pd.Timestamp(b["timestamp"]) for b in bars], name="timestamp"),
+        ).sort_index()
+        bars5 = self._resample_5m(df)
+        if len(bars5) < 2:
+            return
+        prev_close = bars5["close"].shift(1)
+        tr = pd.concat(
+            [
+                bars5["high"] - bars5["low"],
+                (bars5["high"] - prev_close).abs(),
+                (bars5["low"] - prev_close).abs(),
+            ],
+            axis=1,
+        ).max(axis=1)
+        self.atr_history[symbol] = [float(v) for v in tr.dropna().tail(14).tolist()]
+
+    def _relative_volume(
+        self,
+        symbol: str,
+        dt: pd.Timestamp,
+        include_bar: Optional[Dict[str, Any]] = None,
+    ) -> Optional[float]:
+        """Current completed 5m volume divided by the prior 20-bar average."""
+        session = self._session_bars(symbol, dt, include_bar=include_bar)
+        bars5 = self._resample_5m(session)
+        if len(bars5) < 6:
+            return None
+        current = float(bars5["volume"].iloc[-1])
+        baseline = float(bars5["volume"].iloc[-21:-1].mean())
+        if baseline <= 0:
+            return None
+        return current / baseline
+
+    def _index_trend(self, dt: pd.Timestamp) -> int:
+        """Return +1/-1 for a QQQ/SPY trend filter, or 0 when unavailable.
+
+        The filter is intentionally passive when the index symbol is not in the
+        running universe or does not have enough bars yet.
+        """
+        for sym in ("QQQ", "SPY"):
+            asset = self.assets.get(sym)
+            if asset is None or asset.current_date != dt.date():
+                continue
+            session = self._session_bars(sym, dt)
+            if len(session) < 5:
+                continue
+            ind = self._compute_indicators(session, symbol=sym)
+            if ind is None:
+                continue
+            vwap, ema9, _ = ind
+            close = float(session["close"].iloc[-1])
+            if close > vwap and close > ema9:
+                return 1
+            if close < vwap and close < ema9:
+                return -1
+            return 0
+        return 0
+
+    def _option_delta_estimate(self) -> float:
+        return OPTION_DELTA_ITM if self.contract_mode.lower() == "itm" else OPTION_DELTA_ATM
+
+    def _size_position(self, asset: AssetState, risk_points: float) -> int:
+        """Size by dollar risk, not by a fixed contract count.
+
+        ``risk_budget <= 0`` keeps the old fixed-size behaviour for tests and
+        for operators who explicitly want it.
+        """
+        if self.risk_budget <= 0:
+            return max(1, int(self.contracts))
+        budget = self.risk_budget
+        if asset.max_loss_per_trade > 0:
+            budget = min(budget, asset.max_loss_per_trade)
+        per_contract = max(1.0, risk_points * 100.0 * self._option_delta_estimate())
+        qty = int(math.floor(budget / per_contract))
+        if qty < 1:
+            self.log_callback(
+                f"[{asset.symbol}] NO SIZE: one contract risks "
+                f"${per_contract:.2f}, above the ${budget:.2f} budget. "
+                f"Skipping the setup."
+            )
+            return 0
+        return min(qty, self.max_contracts)
 
     def _start_new_day(self, asset: AssetState, dt: pd.Timestamp):
         session_date = dt.date()
@@ -412,6 +614,10 @@ class LiveTradingEngine:
         asset.last_5m_ts = None
         asset.last_stop_hold_ts = None
         asset.room_gate_warned = False
+        asset.weak_retest_warned = False
+        asset.chase_warned = False
+        asset.index_trend_warned = False
+        asset.confirmation_rel_volume = 0.0
         asset.day_open = 0.0
 
         # Preserve PMH/PML only when the broker bootstrap already populated
@@ -606,7 +812,7 @@ class LiveTradingEngine:
             return
 
         session = self._session_bars(symbol, dt, include_bar=bar)
-        indicators = self._compute_indicators(session)
+        indicators = self._compute_indicators(session, symbol=asset.symbol)
         if indicators is None:
             return
         vwap_val, ema9_val, atr5m = indicators
@@ -623,13 +829,13 @@ class LiveTradingEngine:
             return
 
         # Hard flatten already happens in management; no new entries after
-        # 15:30. Entry window is 09:35-11:00 ET. The bar is timestamped at its
-        # open, so use the bar's *end* time for these windows: the 09:34 bar
-        # closes at 09:35 and the 10:59 bar closes at 11:00.
+        # 15:30. The entry window defaults to 09:45-11:00 ET (configurable).
+        # The bar is timestamped at its open, so use the bar's *end* time:
+        # the 09:44 bar closes at 09:45 and the 10:59 bar closes at 11:00.
         bar_end_time = (dt + pd.Timedelta(minutes=1)).time()
         if bar_end_time >= datetime.time(15, 30):
             return
-        if not (datetime.time(9, 35) <= bar_end_time <= datetime.time(11, 0)):
+        if not (self.entry_start_time <= bar_end_time <= datetime.time(11, 0)):
             return
         if asset.daily_trade_count >= 2:
             return
@@ -695,8 +901,34 @@ class LiveTradingEngine:
         buffer = max(0.02, 0.10 * atr)
         close5 = bar5["close"]
 
+        # Relative-volume filter: the confirmation candle must be backed by
+        # more activity than the recent average. Skipped until enough 5m bars
+        # exist, so the first trades are not blocked by a missing baseline.
+        rel_vol = self._relative_volume(asset.symbol, bar_time)
+        if (
+            self.min_relative_volume > 0
+            and rel_vol is not None
+            and rel_vol < self.min_relative_volume
+        ):
+            self.log_callback(
+                f"[{asset.symbol}] CONFIRMATION SKIPPED: relative volume "
+                f"{rel_vol:.2f}x < {self.min_relative_volume:.2f}x"
+            )
+            return
+
+        # Index trend filter: do not fight QQQ/SPY. The index symbol itself is
+        # exempt, and the filter is passive when the index is unavailable.
+        trend = 0 if asset.symbol in ("QQQ", "SPY") else self._index_trend(bar_time)
+
         # LONG confirmation
         if close5 > asset.pmh + buffer:
+            if self.require_index_trend and trend < 0:
+                if not asset.index_trend_warned:
+                    asset.index_trend_warned = True
+                    self.log_callback(
+                        f"[{asset.symbol}] LONG skipped: QQQ/SPY trend is bearish"
+                    )
+                return
             if asset.direction_filter == "short_only":
                 return
             if close5 < vwap or close5 < ema9:
@@ -713,6 +945,10 @@ class LiveTradingEngine:
             asset.armed_time = _normalize_timestamp(bar_time).to_pydatetime()
             asset.armed_bars = 0
             asset.room_gate_warned = False
+            asset.weak_retest_warned = False
+            asset.chase_warned = False
+            asset.index_trend_warned = False
+            asset.confirmation_rel_volume = rel_vol or 0.0
 
             vwap_diff = abs(vwap - asset.pmh)
             if vwap_diff <= 0.20:
@@ -741,6 +977,13 @@ class LiveTradingEngine:
 
         # SHORT confirmation
         elif close5 < asset.pml - buffer:
+            if self.require_index_trend and trend > 0:
+                if not asset.index_trend_warned:
+                    asset.index_trend_warned = True
+                    self.log_callback(
+                        f"[{asset.symbol}] SHORT skipped: QQQ/SPY trend is bullish"
+                    )
+                return
             if asset.direction_filter == "long_only":
                 return
             if close5 > vwap or close5 > ema9:
@@ -757,6 +1000,10 @@ class LiveTradingEngine:
             asset.armed_time = _normalize_timestamp(bar_time).to_pydatetime()
             asset.armed_bars = 0
             asset.room_gate_warned = False
+            asset.weak_retest_warned = False
+            asset.chase_warned = False
+            asset.index_trend_warned = False
+            asset.confirmation_rel_volume = rel_vol or 0.0
 
             vwap_diff = abs(vwap - asset.pml)
             if vwap_diff <= 0.20:
@@ -784,6 +1031,77 @@ class LiveTradingEngine:
             )
 
     # ─── Retest and entry ───
+
+    def _retest_quality_ok(
+        self,
+        asset: AssetState,
+        bar: Dict[str, Any],
+        level: float,
+        atr: float,
+        is_long: bool,
+    ) -> bool:
+        """Apply the rejection-buffer, candle-quality, and no-chase filters."""
+        low = float(bar["low"])
+        high = float(bar["high"])
+        close = float(bar["close"])
+
+        # A close 3-5 cents beyond the level is noise, not a rejection. Require
+        # a real close back on the breakout side.
+        buffer = REJECTION_BUFFER_ATR * atr
+        distance_beyond = (close - level) if is_long else (level - close)
+        if distance_beyond < buffer:
+            if not asset.weak_retest_warned:
+                asset.weak_retest_warned = True
+                self.log_callback(
+                    f"[{asset.symbol}] WEAK RETEST: close ${close:.2f} is only "
+                    f"${max(0.0, distance_beyond):.2f} beyond ${level:.2f} "
+                    f"(need ${buffer:.2f} = {REJECTION_BUFFER_ATR:.2f} x ATR)"
+                )
+            return False
+
+        if self.require_rejection_candle:
+            candle_range = high - low
+            if candle_range <= 0:
+                return False
+            if candle_range > MAX_RETEST_RANGE_ATR * atr:
+                if not asset.weak_retest_warned:
+                    asset.weak_retest_warned = True
+                    self.log_callback(
+                        f"[{asset.symbol}] WEAK RETEST: candle range "
+                        f"${candle_range:.2f} > {MAX_RETEST_RANGE_ATR:.1f} x ATR "
+                        f"${atr:.2f}"
+                    )
+                return False
+            close_pos = (close - low) / candle_range
+            if is_long and close_pos < REJECTION_CLOSE_FRACTION:
+                if not asset.weak_retest_warned:
+                    asset.weak_retest_warned = True
+                    self.log_callback(
+                        f"[{asset.symbol}] WEAK RETEST: close is in the bottom "
+                        f"{close_pos * 100:.0f}% of the candle"
+                    )
+                return False
+            if not is_long and close_pos > (1.0 - REJECTION_CLOSE_FRACTION):
+                if not asset.weak_retest_warned:
+                    asset.weak_retest_warned = True
+                    self.log_callback(
+                        f"[{asset.symbol}] WEAK RETEST: close is in the top "
+                        f"{close_pos * 100:.0f}% of the candle"
+                    )
+                return False
+
+        # Do not chase an entry that has already run away from the level.
+        if self.max_entry_distance_atr > 0 and distance_beyond > self.max_entry_distance_atr * atr:
+            if not asset.chase_warned:
+                asset.chase_warned = True
+                self.log_callback(
+                    f"[{asset.symbol}] ENTRY SKIPPED: close is "
+                    f"${distance_beyond:.2f} beyond ${level:.2f} "
+                    f"(> {self.max_entry_distance_atr:.2f} x ATR); no chasing"
+                )
+            return False
+
+        return True
 
     def _check_retest_and_entry(
         self,
@@ -848,12 +1166,35 @@ class LiveTradingEngine:
                     )
                 return
 
+            if (
+                self.require_index_trend
+                and asset.symbol not in ("QQQ", "SPY")
+                and self._index_trend(bar_ts) < 0
+            ):
+                if not asset.index_trend_warned:
+                    asset.index_trend_warned = True
+                    self.log_callback(
+                        f"[{asset.symbol}] ENTRY SKIPPED: QQQ/SPY trend turned bearish"
+                    )
+                return
+
             # FIX: a retest requires the wick to actually reach the level.
             # (level - low) alone also matched bars whose low stayed above it.
             penetration = level - low
             touched = low <= level + 1e-9
-            if touched and 0.0 <= penetration <= max_penetration and close >= level:
-                self._execute_entry(asset, fill_price=close, level=level, bar_time=bar_dt)
+            if (
+                touched
+                and 0.0 <= penetration <= max_penetration
+                and self._retest_quality_ok(asset, bar, level, atr, is_long=True)
+            ):
+                self._execute_entry(
+                    asset,
+                    fill_price=close,
+                    level=level,
+                    bar_time=bar_dt,
+                    atr=atr,
+                    retest_bar=bar,
+                )
 
         elif asset.direction == TradeDirection.SHORT:
             asset.min_extension = min(asset.min_extension, low)
@@ -880,10 +1221,33 @@ class LiveTradingEngine:
                     )
                 return
 
+            if (
+                self.require_index_trend
+                and asset.symbol not in ("QQQ", "SPY")
+                and self._index_trend(bar_ts) > 0
+            ):
+                if not asset.index_trend_warned:
+                    asset.index_trend_warned = True
+                    self.log_callback(
+                        f"[{asset.symbol}] ENTRY SKIPPED: QQQ/SPY trend turned bullish"
+                    )
+                return
+
             penetration = high - level
             touched = high >= level - 1e-9
-            if touched and 0.0 <= penetration <= max_penetration and close <= level:
-                self._execute_entry(asset, fill_price=close, level=level, bar_time=bar_dt)
+            if (
+                touched
+                and 0.0 <= penetration <= max_penetration
+                and self._retest_quality_ok(asset, bar, level, atr, is_long=False)
+            ):
+                self._execute_entry(
+                    asset,
+                    fill_price=close,
+                    level=level,
+                    bar_time=bar_dt,
+                    atr=atr,
+                    retest_bar=bar,
+                )
 
     # ─── Entry execution ───
 
@@ -893,6 +1257,8 @@ class LiveTradingEngine:
         fill_price: float,
         level: float,
         bar_time: datetime.datetime,
+        atr: float = 0.0,
+        retest_bar: Optional[Dict[str, Any]] = None,
     ) -> bool:
         is_long = asset.direction != TradeDirection.SHORT
         if asset.direction is None:
@@ -907,30 +1273,88 @@ class LiveTradingEngine:
             if asset.is_confluence_a_plus
             else (asset.setup_type.value if asset.setup_type else "TYPE_A")
         )
+        retest_low = float(retest_bar["low"]) if retest_bar else float(fill_price)
+        retest_high = float(retest_bar["high"]) if retest_bar else float(fill_price)
 
-        # FIX: the initial stop is always $0.05 beyond the retest level.
-        # The old max()/min() formulas could place it on the wrong side.
+        # Thesis stop: still level -/+ $0.05. It is the rule's invalidation
+        # level, not the dollar risk unit.
         if is_long:
             stop_price = round(level - STOP_BUFFER, 2)
             target_t1 = max(asset.max_extension, fill_price)
-            target_t2 = target_t1 + 0.5 * pm_range
-            entry_reason = (
-                f"Confirmed {retest_label} LONG breakout retest holding above ${level:.2f} "
-                f"(confirmation at ${asset.confirmation_price:.2f}, retest candle low at ${fill_price:.2f})"
-            )
         else:
             stop_price = round(level + STOP_BUFFER, 2)
-            target_t1 = min(asset.min_extension if asset.min_extension > 0 else fill_price, fill_price)
-            target_t2 = target_t1 - 0.5 * pm_range
-            entry_reason = (
-                f"Confirmed {retest_label} SHORT breakdown retest rejecting below ${level:.2f} "
-                f"(confirmation at ${asset.confirmation_price:.2f}, retest candle high at ${fill_price:.2f})"
+            target_t1 = min(
+                asset.min_extension if asset.min_extension > 0 else fill_price,
+                fill_price,
             )
 
-        # Default estimated option price (~0.80 delta ITM)
+        # Real risk unit. It is always at least 0.25 beyond the thesis stop so
+        # the 5m-close / wick rules remain the primary exit; the hard stop is
+        # the capital-protection backstop that caps gap and spread overshoot.
+        stop_distance = abs(fill_price - stop_price)
+        risk_points = max(
+            self.hard_stop_atr * atr,
+            stop_distance + HARD_STOP_WICK_BUFFER,
+            MIN_RISK_POINTS,
+        )
+        hard_stop_price = (
+            round(fill_price - risk_points, 2)
+            if is_long
+            else round(fill_price + risk_points, 2)
+        )
+
+        # T1 must pay for the risk. If the session HOD/LOD is closer than
+        # min_t1_r x R, the trade has no positive geometry; skip it.
+        t1_distance = abs(target_t1 - fill_price)
+        if self.min_t1_r > 0 and t1_distance < self.min_t1_r * risk_points:
+            self.log_callback(
+                f"[{asset.symbol}] ENTRY SKIPPED: T1 ${target_t1:.2f} is only "
+                f"{t1_distance / risk_points:.2f}R from entry "
+                f"(need {self.min_t1_r:.2f}R; R=${risk_points:.2f})"
+            )
+            asset.state = StrategyState.IDLE
+            asset.setup_type = None
+            asset.direction = None
+            asset.room_gate_warned = False
+            return False
+
+        # T2: keep the spec's 0.5 x premarket-range extension when it already
+        # sits in a sane 2-3R band; otherwise clamp it into that band.
+        spec_t2 = target_t1 + (0.5 * pm_range if is_long else -0.5 * pm_range)
+        t2_distance = abs(spec_t2 - fill_price)
+        if self.t2_min_r > 0:
+            t2_distance = max(t2_distance, self.t2_min_r * risk_points)
+        if self.t2_max_r > 0:
+            t2_distance = min(t2_distance, self.t2_max_r * risk_points)
+        target_t2 = fill_price + (t2_distance if is_long else -t2_distance)
+
+        if is_long:
+            entry_reason = (
+                f"Confirmed {retest_label} LONG breakout retest holding above ${level:.2f} "
+                f"(confirmation at ${asset.confirmation_price:.2f}, retest candle "
+                f"low at ${retest_low:.2f})"
+            )
+        else:
+            entry_reason = (
+                f"Confirmed {retest_label} SHORT breakdown retest rejecting below ${level:.2f} "
+                f"(confirmation at ${asset.confirmation_price:.2f}, retest candle "
+                f"high at ${retest_high:.2f})"
+            )
+
+        # Default estimated option price (~1.5% of underlying for deep ITM)
         est_option_price = max(1.0, round(fill_price * 0.015, 2))
         contract_symbol = f"{asset.symbol}_{contract_type}_SIM"
-        trade_contracts = self.contracts
+        trade_contracts = self._size_position(asset, risk_points)
+        if trade_contracts <= 0:
+            self.log_callback(
+                f"[{asset.symbol}] ENTRY SKIPPED: risk unit "
+                f"${risk_points:.2f} is too wide for the risk budget."
+            )
+            asset.state = StrategyState.IDLE
+            asset.setup_type = None
+            asset.direction = None
+            asset.room_gate_warned = False
+            return False
 
         if not self.dry_run and self.executor:
             contract = self.executor.find_best_option_contract(
@@ -941,13 +1365,16 @@ class LiveTradingEngine:
             )
             if not contract:
                 self.log_callback(
-                    f"[!] Could not find active option contract for {asset.symbol}. Entry aborted."
+                    f"[!] Could not find an active, liquid option contract for "
+                    f"{asset.symbol}. Entry aborted."
                 )
                 asset.state = StrategyState.IDLE
                 return False
 
             contract_symbol = contract
-            order_res = self.executor.buy_to_open(contract_symbol=contract, qty=self.contracts)
+            order_res = self.executor.buy_to_open(
+                contract_symbol=contract, qty=trade_contracts
+            )
             if not order_res.get("success", False):
                 self.log_callback(
                     f"[!] Broker buy order not filled for {asset.symbol}: "
@@ -972,8 +1399,17 @@ class LiveTradingEngine:
                 quote_price = self.executor.get_latest_option_price(contract)
                 if quote_price:
                     est_option_price = float(quote_price)
+
+            # NOTE: ``filled_price`` here is the option premium, not the
+            # underlying. Never re-anchor the underlying hard stop to it.
+            # The risk unit stays anchored to the signal close, which is the
+            # only underlying price this engine actually observed.
         else:
             asset.contract_symbol = contract_symbol
+
+        planned_risk_dollars = (
+            risk_points * 100.0 * self._option_delta_estimate() * trade_contracts
+        )
 
         # Commit the position only after a valid fill (or in dry-run).
         asset.contract_symbol = contract_symbol
@@ -989,6 +1425,15 @@ class LiveTradingEngine:
         asset.runner_qty_exited = 0
         asset.stop_price = stop_price
         asset.initial_stop_price = stop_price
+        asset.initial_risk_points = round(risk_points, 2)
+        asset.hard_stop_price = hard_stop_price
+        asset.planned_risk_dollars = round(planned_risk_dollars, 2)
+        asset.entry_retest_high = retest_high
+        asset.entry_retest_low = retest_low
+        asset.mfe_points = 0.0
+        asset.mae_points = 0.0
+        asset.mfe_option_price = est_option_price
+        asset.mae_option_price = est_option_price
         asset.target_hod_lod = round(target_t1, 2)
         asset.target_t2 = round(target_t2, 2)
         asset.retest_level = float(level)
@@ -1016,14 +1461,21 @@ class LiveTradingEngine:
             target_t1=asset.target_hod_lod,
             target_t2=asset.target_t2,
             initial_stop_price=stop_price,
+            initial_risk_points=asset.initial_risk_points,
+            hard_stop_price=hard_stop_price,
+            planned_risk_dollars=asset.planned_risk_dollars,
+            retest_low=retest_low,
+            retest_high=retest_high,
         )
         asset.trade_id = trade_id
 
         self.log_callback(
             f"⚡ ENTRY TRIGGERED [{trade_id}]: {asset.symbol} {asset.direction.value} "
             f"({contract_symbol}) @ ${fill_price:.2f} (Opt: ${est_option_price:.2f}) | "
-            f"Stop: ${asset.stop_price:.2f} | T1: ${asset.target_hod_lod:.2f} | "
-            f"T2: ${asset.target_t2:.2f}"
+            f"Qty: {trade_contracts} | Stop: ${asset.stop_price:.2f} | "
+            f"Hard 1R: ${asset.hard_stop_price:.2f} (R=${asset.initial_risk_points:.2f}, "
+            f"risk=${asset.planned_risk_dollars:.0f}) | "
+            f"T1: ${asset.target_hod_lod:.2f} | T2: ${asset.target_t2:.2f}"
         )
         return True
 
@@ -1043,6 +1495,38 @@ class LiveTradingEngine:
         bar_low = bar["low"]
         bar_time = bar["timestamp"].to_pydatetime()
 
+        # Track excursions before any exit so the journal records what the
+        # trade actually offered. Option values are estimated from the same
+        # delta used for sizing; entry/exit fills remain the broker's prices.
+        if asset.entry_option_price > 0:
+            if asset.mfe_option_price <= 0:
+                asset.mfe_option_price = asset.entry_option_price
+            if asset.mae_option_price <= 0:
+                asset.mae_option_price = asset.entry_option_price
+        if asset.direction == TradeDirection.LONG:
+            asset.mfe_points = max(
+                asset.mfe_points, max(0.0, bar_high - asset.entry_underlying_price)
+            )
+            asset.mae_points = max(
+                asset.mae_points, max(0.0, asset.entry_underlying_price - bar_low)
+            )
+        else:
+            asset.mfe_points = max(
+                asset.mfe_points, max(0.0, asset.entry_underlying_price - bar_low)
+            )
+            asset.mae_points = max(
+                asset.mae_points, max(0.0, bar_high - asset.entry_underlying_price)
+            )
+        delta_est = self._option_delta_estimate()
+        asset.mfe_option_price = max(
+            asset.mfe_option_price,
+            asset.entry_option_price + asset.mfe_points * delta_est,
+        )
+        asset.mae_option_price = min(
+            asset.mae_option_price,
+            max(0.01, asset.entry_option_price - asset.mae_points * delta_est),
+        )
+
         # Hard flatten at 15:30 ET. A bar timestamped 15:29 covers the final
         # minute before the flatten time and ends at 15:30.
         bar_end_time = (bar["timestamp"] + pd.Timedelta(minutes=1)).time()
@@ -1058,7 +1542,7 @@ class LiveTradingEngine:
                 if asset.direction == TradeDirection.LONG
                 else asset.entry_underlying_price - current_price
             )
-            approx_opt_pnl = pts * 100.0 * 0.80 * asset.contracts_open
+            approx_opt_pnl = pts * 100.0 * delta_est * asset.contracts_open
             if approx_opt_pnl <= -asset.max_loss_per_trade:
                 self.log_callback(f"[{asset.symbol}] MAX LOSS CAP HIT (-${asset.max_loss_per_trade:.2f})")
                 self._exit_trade(asset, current_price, reason="MAX_LOSS_CAP", bar_time=bar_time)
@@ -1076,6 +1560,20 @@ class LiveTradingEngine:
         close5 = bar5["close"] if bar5 is not None else None
 
         if asset.direction == TradeDirection.LONG:
+            # 0. Hard 1R capital-protection stop. It sits beyond the thesis
+            # stop, so normal wicks still hold; it only fires on a real
+            # overshoot. Disabled once T1 has moved the stop to breakeven.
+            if (
+                not asset.t1_hit
+                and asset.hard_stop_price > 0
+                and asset.hard_stop_price < asset.stop_price - 1e-9
+                and bar_low <= asset.hard_stop_price
+            ):
+                self._exit_trade(
+                    asset, asset.hard_stop_price, reason="HARD_STOP", bar_time=bar_time
+                )
+                return
+
             # 1. Intrabar blow-through backup (caps gap risk).
             if bar_low <= asset.stop_price - BLOWTHROUGH_ATR * atr:
                 self._exit_trade(
@@ -1105,7 +1603,7 @@ class LiveTradingEngine:
                     )
                     return
 
-            # 4. T1: trim 50% on the first print of the session HOD.
+            # 4. T1: trim the configured fraction on the first print of HOD/LOD.
             if not asset.t1_hit and bar_high >= asset.target_hod_lod:
                 self._trim_t1(
                     asset, bar_time, trigger_price=asset.target_hod_lod
@@ -1125,6 +1623,18 @@ class LiveTradingEngine:
                 self._update_trail(asset, bar5, ema9, bar_time, is_long=True)
 
         elif asset.direction == TradeDirection.SHORT:
+            # 0. Hard 1R capital-protection stop (see the long side).
+            if (
+                not asset.t1_hit
+                and asset.hard_stop_price > 0
+                and asset.hard_stop_price > asset.stop_price + 1e-9
+                and bar_high >= asset.hard_stop_price
+            ):
+                self._exit_trade(
+                    asset, asset.hard_stop_price, reason="HARD_STOP", bar_time=bar_time
+                )
+                return
+
             if bar_high >= asset.stop_price + BLOWTHROUGH_ATR * atr:
                 self._exit_trade(
                     asset, current_price, reason="BLOWTHROUGH_STOP", bar_time=bar_time
@@ -1221,7 +1731,13 @@ class LiveTradingEngine:
             )
             return
 
-        trim_qty = max(1, asset.contracts_open // 2)
+        contracts_before = asset.contracts_open
+        trim_qty = max(1, int(round(contracts_before * self.t1_trim_fraction)))
+        trim_qty = min(trim_qty, max(0, contracts_before - 1))
+        if trim_qty <= 0:
+            asset.t1_hit = True
+            asset.stop_price = asset.entry_underlying_price
+            return
         trim_option_price = None
 
         if not self.dry_run and self.executor and asset.contract_symbol:
@@ -1245,7 +1761,10 @@ class LiveTradingEngine:
             else:
                 pts = asset.entry_underlying_price - trigger_price
             trim_option_price = max(
-                0.05, round(asset.entry_option_price + pts * 0.80, 2)
+                0.05,
+                round(
+                    asset.entry_option_price + pts * self._option_delta_estimate(), 2
+                ),
             )
 
         asset.contracts_open -= trim_qty
@@ -1272,7 +1791,8 @@ class LiveTradingEngine:
             )
 
         self.log_callback(
-            f"[{asset.symbol}] T1 HIT! Banked 50% trim ({trim_qty}x) @ ${trigger_price:.2f} "
+            f"[{asset.symbol}] T1 HIT! Banked {trim_qty}/{contracts_before} trim "
+            f"({trim_qty}x) @ ${trigger_price:.2f} "
             f"(PnL: ${trim_pnl:+,.2f}). Stop -> Breakeven ${asset.entry_underlying_price:.2f}"
         )
 
@@ -1288,9 +1808,11 @@ class LiveTradingEngine:
             return
 
         if is_long:
+            # Primary trail: prior completed 5-minute low, never below
+            # breakeven. The 9 EMA is no longer mixed into the stop because it
+            # tightened runners too early on the losing trades.
             trail = max(
                 bar5["low"] - TRAIL_BUFFER,
-                ema9 - EMA_TRAIL_BUFFER,
                 asset.entry_underlying_price,
             )
             if trail > asset.stop_price + 1e-9:
@@ -1311,7 +1833,6 @@ class LiveTradingEngine:
         else:
             trail = min(
                 bar5["high"] + TRAIL_BUFFER,
-                ema9 + EMA_TRAIL_BUFFER,
                 asset.entry_underlying_price,
             )
             if trail < asset.stop_price - 1e-9:
@@ -1379,7 +1900,12 @@ class LiveTradingEngine:
 
         if exit_option_price is None:
             exit_option_price = max(
-                0.01, round(asset.entry_option_price + pts * 0.80, 2)
+                0.01,
+                round(
+                    asset.entry_option_price
+                    + pts * self._option_delta_estimate(),
+                    2,
+                ),
             )
 
         realized_runner_pnl = (
@@ -1427,6 +1953,11 @@ class LiveTradingEngine:
                 detailed_exit_reason=detailed_reason,
                 runner_pnl=runner_pnl,
                 remaining_qty=asset.runner_qty_exited,
+                final_exit_qty=filled_qty,
+                mfe_points=asset.mfe_points,
+                mae_points=asset.mae_points,
+                mfe_option_price=asset.mfe_option_price,
+                mae_option_price=asset.mae_option_price,
             )
 
         self.log_callback(
@@ -1453,7 +1984,13 @@ class LiveTradingEngine:
         # Loss/capital-protection lockout: a negative total OR a failed setup
         # (stopped out) ends the day, even if a trim happened to leave the
         # trade net positive.
-        setup_failed = reason in ("STOP_LOSS", "BLOWTHROUGH_STOP", "MAX_LOSS_CAP", "5M_CLOSE_STOP")
+        setup_failed = reason in (
+            "STOP_LOSS",
+            "BLOWTHROUGH_STOP",
+            "HARD_STOP",
+            "MAX_LOSS_CAP",
+            "5M_CLOSE_STOP",
+        )
         if total_net_pnl < 0 or setup_failed:
             self.had_loss_today = True
             if setup_failed:
@@ -1471,8 +2008,8 @@ class LiveTradingEngine:
     def _detailed_exit_reason(self, asset: AssetState, reason: str) -> str:
         if reason == "T2_TARGET_HIT":
             return (
-                f"Full 1.5x premarket-range extension target reached at "
-                f"${asset.target_t2:.2f}"
+                f"Runner target reached at ${asset.target_t2:.2f} "
+                f"(2-3R clamp of the 0.5x premarket-range extension)"
             )
         if reason == "STOP_LOSS":
             return (
@@ -1483,6 +2020,11 @@ class LiveTradingEngine:
             return (
                 f"Intrabar blow-through beyond the stop (${asset.stop_price:.2f}) "
                 f"by more than 0.5 x ATR"
+            )
+        if reason == "HARD_STOP":
+            return (
+                f"Hard 1R capital-protection stop at ${asset.hard_stop_price:.2f} "
+                f"(planned risk ${asset.planned_risk_dollars:.2f})"
             )
         if reason == "TRAIL_STOP":
             return f"Runner retraced through the trailing stop at ${asset.stop_price:.2f}"
@@ -1506,6 +2048,15 @@ class LiveTradingEngine:
         asset.entry_option_price = 0.0
         asset.stop_price = 0.0
         asset.initial_stop_price = 0.0
+        asset.initial_risk_points = 0.0
+        asset.hard_stop_price = 0.0
+        asset.planned_risk_dollars = 0.0
+        asset.entry_retest_high = 0.0
+        asset.entry_retest_low = 0.0
+        asset.mfe_points = 0.0
+        asset.mae_points = 0.0
+        asset.mfe_option_price = 0.0
+        asset.mae_option_price = 0.0
         asset.target_hod_lod = 0.0
         asset.target_t2 = 0.0
         asset.banked_trim_pnl = 0.0
@@ -1515,6 +2066,9 @@ class LiveTradingEngine:
         asset.direction = None
         asset.armed_time = None
         asset.room_gate_warned = False
+        asset.weak_retest_warned = False
+        asset.chase_warned = False
+        asset.index_trend_warned = False
 
     # ─── Restart reconciliation ───
 
@@ -1582,6 +2136,15 @@ class LiveTradingEngine:
             asset.target_t2 = trade.target_t2
             asset.stop_price = trade.stop_price
             asset.initial_stop_price = trade.initial_stop_price or trade.stop_price
+            asset.initial_risk_points = trade.initial_risk_points
+            asset.hard_stop_price = trade.hard_stop_price
+            asset.planned_risk_dollars = trade.planned_risk_dollars
+            asset.entry_retest_high = trade.retest_high
+            asset.entry_retest_low = trade.retest_low
+            asset.mfe_points = trade.mfe_points
+            asset.mae_points = trade.mae_points
+            asset.mfe_option_price = trade.mfe_option_price
+            asset.mae_option_price = trade.mae_option_price
             asset.trade_id = trade.trade_id
             asset.retest_level = trade.retest_level
             asset.banked_trim_pnl = trade.banked_trim_pnl

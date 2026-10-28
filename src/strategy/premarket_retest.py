@@ -1,4 +1,5 @@
 import datetime
+import math
 import backtrader as bt
 from ..indicators.session_vwap import SessionVWAP
 from .state_machine import StrategyState, SetupType, TradeDirection
@@ -32,9 +33,23 @@ class PremarketRetestStrategy(bt.Strategy):
         ('initial_stop_buffer', 0.05),   # Initial stop is level -/+ this buffer
         ('blowthrough_atr', 0.5),        # Intrabar backup invalidation beyond stop (x ATR)
         ('initial_stop_atr', 0.30),      # Legacy parameter retained for compatibility
+        ('hard_stop_atr', 0.50),         # Real risk unit: 0.5 x ATR from entry
+        ('hard_stop_wick_buffer', 0.25), # Keep the 1R stop beyond the thesis stop
+        ('min_risk_points', 0.20),
+        ('min_t1_r', 1.5),               # Skip setups whose T1 is closer than this
+        ('t1_trim_fraction', 1.0 / 3.0), # Keep 2/3 of the position for the runner
+        ('t2_min_r', 2.0),
+        ('t2_max_r', 3.0),
+        ('risk_budget', 200.0),          # 0 = use the fixed 'contracts' count
+        ('max_contracts', 3),
+        ('rejection_buffer_atr', 0.10),
+        ('require_rejection_candle', True),
+        ('max_retest_range_atr', 1.5),
+        ('min_relative_volume', 1.5),
+        ('max_entry_distance_atr', 0.50),
         ('max_hold_minutes', 0),         # 0 = disabled (the spec has no 30-min exit)
         ('require_confluence_for_type_a', False), # If True, only take Type A if VWAP aligns (A+ Confluence)
-        ('entry_window_start', datetime.time(9, 35)),
+        ('entry_window_start', datetime.time(9, 45)),
         ('entry_window_end', datetime.time(11, 0)),
         ('eod_flatten_time', datetime.time(15, 30)),
         ('contracts', 2),                # 2 contracts: enables 1 contract trim at T1 + 1 contract runner
@@ -83,10 +98,16 @@ class PremarketRetestStrategy(bt.Strategy):
         self.target_t2 = 0.0
         self.stop_price = 0.0
         self.initial_stop_price = 0.0
+        self.initial_risk_points = 0.0
+        self.hard_stop_price = 0.0
+        self.planned_risk_dollars = 0.0
+        self.active_contracts = 0
         self.contracts_open = 0
         self.trimmed_contracts = 0
         self.trim_pnl_banked = 0.0
         self.trim_time = None
+        self.mfe_points = 0.0
+        self.mae_points = 0.0
 
         # Analytics Records
         self.trade_records = []
@@ -222,6 +243,19 @@ class PremarketRetestStrategy(bt.Strategy):
         vwap_val = self.vwap.vwap[0]
         ema9_val = self.ema9[0]
 
+        # Relative-volume filter: the confirmation 5m candle must be backed by
+        # more activity than the recent average. Passive until enough bars
+        # exist, and deliberately not an indicator so it cannot delay next().
+        if self.p.min_relative_volume > 0:
+            try:
+                vols = list(self.data5m.volume.get(size=min(21, len(self.data5m))))
+            except Exception:
+                vols = []
+            if len(vols) >= 6:
+                baseline = sum(vols[:-1]) / max(1, len(vols) - 1)
+                if baseline > 0 and (vols[-1] / baseline) < self.p.min_relative_volume:
+                    return
+
         # Long Confirmation
         if close5m > pmh + buffer:
             # Direction filter: skip longs if short_only
@@ -349,7 +383,13 @@ class PremarketRetestStrategy(bt.Strategy):
 
             # Wick Retest Trigger: the wick must actually reach the level.
             penetration = target_level - low
-            if low <= target_level and 0.0 <= penetration <= min(tolerance, self.p.max_penetration) and close >= target_level:
+            if (
+                low <= target_level
+                and 0.0 <= penetration <= min(tolerance, self.p.max_penetration)
+                and self._retest_quality_ok(
+                    target_level, low, high, close, atr, is_long=True
+                )
+            ):
                 self._execute_entry(fill_price=close, level=target_level)
 
         elif self.direction == TradeDirection.SHORT:
@@ -368,37 +408,158 @@ class PremarketRetestStrategy(bt.Strategy):
                 return
 
             penetration = high - target_level
-            if high >= target_level and 0.0 <= penetration <= min(tolerance, self.p.max_penetration) and close <= target_level:
+            if (
+                high >= target_level
+                and 0.0 <= penetration <= min(tolerance, self.p.max_penetration)
+                and self._retest_quality_ok(
+                    target_level, low, high, close, atr, is_long=False
+                )
+            ):
                 self._execute_entry(fill_price=close, level=target_level)
 
+    def _retest_quality_ok(self, level, low, high, close, atr, is_long):
+        """Mirror the live rejection-buffer, candle-quality, and no-chase rules."""
+        buffer = self.p.rejection_buffer_atr * atr
+        distance = (close - level) if is_long else (level - close)
+        if distance < buffer:
+            self.log(
+                f"WEAK RETEST: close {close:.2f} only {distance:.2f} beyond "
+                f"{level:.2f} (need {buffer:.2f})"
+            )
+            return False
+
+        if self.p.require_rejection_candle:
+            candle_range = high - low
+            if candle_range <= 0:
+                return False
+            if candle_range > self.p.max_retest_range_atr * atr:
+                self.log(
+                    f"WEAK RETEST: candle range {candle_range:.2f} > "
+                    f"{self.p.max_retest_range_atr:.1f} x ATR"
+                )
+                return False
+            close_pos = (close - low) / candle_range
+            if is_long and close_pos < 0.66:
+                self.log(f"WEAK RETEST: close in bottom {close_pos*100:.0f}%")
+                return False
+            if not is_long and close_pos > 0.34:
+                self.log(f"WEAK RETEST: close in top {close_pos*100:.0f}%")
+                return False
+
+        if (
+            self.p.max_entry_distance_atr > 0
+            and distance > self.p.max_entry_distance_atr * atr
+        ):
+            self.log(
+                f"NO CHASE: close {distance:.2f} beyond {level:.2f} "
+                f"(> {self.p.max_entry_distance_atr:.2f} x ATR)"
+            )
+            return False
+        return True
+
     def _execute_entry(self, fill_price: float, level: float):
+        atr = self.get_atr5m()
+        pm_range = max(0.50, self.data1m.pmh[0] - self.data1m.pml[0])
+
+        if self.direction == TradeDirection.LONG:
+            stop_price = level - self.p.initial_stop_buffer
+            target_t1 = max(self.max_extension, fill_price)
+        else:
+            stop_price = level + self.p.initial_stop_buffer
+            target_t1 = min(self.min_extension, fill_price)
+
+        stop_distance = abs(fill_price - stop_price)
+        risk_points = max(
+            self.p.hard_stop_atr * atr,
+            stop_distance + self.p.hard_stop_wick_buffer,
+            self.p.min_risk_points,
+        )
+        hard_stop_price = (
+            round(fill_price - risk_points, 2)
+            if self.direction == TradeDirection.LONG
+            else round(fill_price + risk_points, 2)
+        )
+
+        # T1 must pay for the real risk. If the session HOD/LOD is closer than
+        # min_t1_r x R, skip the trade instead of entering negative geometry.
+        t1_distance = abs(target_t1 - fill_price)
+        if self.p.min_t1_r > 0 and t1_distance < self.p.min_t1_r * risk_points:
+            self.log(
+                f"SKIP: T1 {target_t1:.2f} is only "
+                f"{t1_distance / risk_points:.2f}R from entry "
+                f"(need {self.p.min_t1_r:.2f}R; R={risk_points:.2f})"
+            )
+            self.state = StrategyState.IDLE
+            return
+
+        # Keep the spec's 0.5 x premarket-range extension when it is in a sane
+        # 2-3R band; otherwise clamp it.
+        spec_t2 = (
+            target_t1 + 0.5 * pm_range
+            if self.direction == TradeDirection.LONG
+            else target_t1 - 0.5 * pm_range
+        )
+        t2_distance = abs(spec_t2 - fill_price)
+        if self.p.t2_min_r > 0:
+            t2_distance = max(t2_distance, self.p.t2_min_r * risk_points)
+        if self.p.t2_max_r > 0:
+            t2_distance = min(t2_distance, self.p.t2_max_r * risk_points)
+        target_t2 = (
+            fill_price + t2_distance
+            if self.direction == TradeDirection.LONG
+            else fill_price - t2_distance
+        )
+
+        delta = self.options_model.contract_delta
+        if self.p.risk_budget > 0:
+            per_contract = max(1.0, risk_points * 100.0 * delta)
+            qty = int(math.floor(self.p.risk_budget / per_contract))
+            if qty < 1:
+                self.log(
+                    f"SKIP: one contract risks ${per_contract:.2f}, above the "
+                    f"${self.p.risk_budget:.2f} budget"
+                )
+                self.state = StrategyState.IDLE
+                return
+            qty = min(int(self.p.max_contracts), qty)
+        else:
+            qty = self.p.contracts
+
         self.entry_time = self.data1m.datetime.datetime(0)
         self.entry_price = fill_price
         self.t1_hit = False
-        self.contracts_open = self.p.contracts
+        self.active_contracts = qty
+        self.contracts_open = qty
         self.trimmed_contracts = 0
         self.trim_pnl_banked = 0.0
         self.trim_time = None
-
-        pm_range = self.data1m.pmh[0] - self.data1m.pml[0]
+        self.stop_price = round(stop_price, 2)
+        self.initial_stop_price = self.stop_price
+        self.initial_risk_points = round(risk_points, 2)
+        self.hard_stop_price = hard_stop_price
+        self.planned_risk_dollars = round(risk_points * 100.0 * delta * qty, 2)
+        self.target_hod_lod = round(target_t1, 2)
+        self.target_t2 = round(target_t2, 2)
+        self.mfe_points = 0.0
+        self.mae_points = 0.0
 
         if self.direction == TradeDirection.LONG:
-            # Initial stop is always just below the retest level.
-            self.stop_price = level - self.p.initial_stop_buffer
-            self.initial_stop_price = self.stop_price
-            self.target_hod_lod = self.max_extension
-            self.target_t2 = self.target_hod_lod + 0.5 * pm_range
-            self.buy(size=self.p.contracts)
-            self.log(f"BUY ENTRY at {fill_price:.2f} | Stop: {self.stop_price:.2f} | T1 HOD: {self.target_hod_lod:.2f} | T2: {self.target_t2:.2f}")
+            self.buy(size=qty)
+            self.log(
+                f"BUY ENTRY at {fill_price:.2f} | Qty {qty} | Stop "
+                f"{self.stop_price:.2f} | Hard 1R {self.hard_stop_price:.2f} "
+                f"(R={risk_points:.2f}, risk=${self.planned_risk_dollars:.0f}) | "
+                f"T1 {self.target_hod_lod:.2f} | T2 {self.target_t2:.2f}"
+            )
             self.traded_levels_today.add(("LONG", round(level, 1)))
         else:
-            # Initial stop is always just above the retest level.
-            self.stop_price = level + self.p.initial_stop_buffer
-            self.initial_stop_price = self.stop_price
-            self.target_hod_lod = self.min_extension
-            self.target_t2 = self.target_hod_lod - 0.5 * pm_range
-            self.sell(size=self.p.contracts)
-            self.log(f"SELL ENTRY at {fill_price:.2f} | Stop: {self.stop_price:.2f} | T1 LOD: {self.target_hod_lod:.2f} | T2: {self.target_t2:.2f}")
+            self.sell(size=qty)
+            self.log(
+                f"SELL ENTRY at {fill_price:.2f} | Qty {qty} | Stop "
+                f"{self.stop_price:.2f} | Hard 1R {self.hard_stop_price:.2f} "
+                f"(R={risk_points:.2f}, risk=${self.planned_risk_dollars:.0f}) | "
+                f"T1 {self.target_hod_lod:.2f} | T2 {self.target_t2:.2f}"
+            )
             self.traded_levels_today.add(("SHORT", round(level, 1)))
 
         if self.setup_records:
@@ -437,7 +598,38 @@ class PremarketRetestStrategy(bt.Strategy):
         bar_high = self.data1m.high[0]
         bar_low = self.data1m.low[0]
 
+        # Track excursions before any exit so the journal records what the
+        # trade actually offered.
         if self.direction == TradeDirection.LONG:
+            self.mfe_points = max(
+                self.mfe_points, max(0.0, bar_high - self.entry_price)
+            )
+            self.mae_points = max(
+                self.mae_points, max(0.0, self.entry_price - bar_low)
+            )
+        else:
+            self.mfe_points = max(
+                self.mfe_points, max(0.0, self.entry_price - bar_low)
+            )
+            self.mae_points = max(
+                self.mae_points, max(0.0, bar_high - self.entry_price)
+            )
+
+        if self.direction == TradeDirection.LONG:
+            # Hard 1R capital-protection stop, disabled after T1.
+            if (
+                not self.t1_hit
+                and self.hard_stop_price > 0
+                and self.hard_stop_price < self.stop_price - 1e-9
+                and bar_low <= self.hard_stop_price
+            ):
+                self.log(
+                    f"HARD STOP 1R at {self.hard_stop_price:.2f} "
+                    f"(planned risk ${self.planned_risk_dollars:.0f})"
+                )
+                self._exit_trade(reason="HARD_STOP", exit_price=self.hard_stop_price)
+                return
+
             # Backup invalidation: intrabar blow-through beyond the stop.
             if bar_low <= self.stop_price - self.p.blowthrough_atr * atr:
                 self.log(f"BLOWTHROUGH EXIT at {current_price:.2f} (stop {self.stop_price:.2f})")
@@ -457,11 +649,15 @@ class PremarketRetestStrategy(bt.Strategy):
                     self._exit_trade(reason="TRAIL_STOP", exit_price=current_price)
                     return
 
-            # 1. Take Profit 1: trim 50% on the first print of the HOD.
+            # 1. Take Profit 1: trim the configured fraction on the first print of the HOD.
             if not self.t1_hit and bar_high >= self.target_hod_lod:
                 t1_price = self.target_hod_lod
                 self.t1_hit = True
-                trim_size = self.contracts_open // 2
+                contracts_before = self.contracts_open
+                trim_size = max(
+                    1, int(round(contracts_before * self.p.t1_trim_fraction))
+                )
+                trim_size = min(trim_size, max(0, contracts_before - 1))
                 if trim_size > 0:
                     pts_t1 = t1_price - self.entry_price
                     res_t1 = self.options_model.calculate_option_pnl(
@@ -471,7 +667,11 @@ class PremarketRetestStrategy(bt.Strategy):
                     self.trimmed_contracts += trim_size
                     self.contracts_open -= trim_size
                     self.trim_time = current_time
-                    self.log(f"TRIM 50% BANKED at {t1_price:.2f} (+${res_t1['net_pnl']:.2f})! Stop -> Breakeven {self.entry_price:.2f}")
+                    self.log(
+                        f"TRIM {trim_size}/{contracts_before} BANKED at "
+                        f"{t1_price:.2f} (+${res_t1['net_pnl']:.2f})! "
+                        f"Stop -> Breakeven {self.entry_price:.2f}"
+                    )
                 self.stop_price = self.entry_price  # Move to breakeven
 
             # 2. Take Profit 2: close the runner on the extension target.
@@ -482,12 +682,25 @@ class PremarketRetestStrategy(bt.Strategy):
 
             # 3. Runner trailing: under the prior 5-min low, never below breakeven.
             if self.t1_hit:
-                trail_level = max(self.data5m.low[0] - 0.03, self.ema9[0] - 0.08)
-                trail_level = max(trail_level, self.entry_price)
+                trail_level = max(self.data5m.low[0] - 0.03, self.entry_price)
                 if trail_level > self.stop_price:
                     self.stop_price = trail_level
 
         elif self.direction == TradeDirection.SHORT:
+            # Hard 1R capital-protection stop, disabled after T1.
+            if (
+                not self.t1_hit
+                and self.hard_stop_price > 0
+                and self.hard_stop_price > self.stop_price + 1e-9
+                and bar_high >= self.hard_stop_price
+            ):
+                self.log(
+                    f"HARD STOP 1R at {self.hard_stop_price:.2f} "
+                    f"(planned risk ${self.planned_risk_dollars:.0f})"
+                )
+                self._exit_trade(reason="HARD_STOP", exit_price=self.hard_stop_price)
+                return
+
             if bar_high >= self.stop_price + self.p.blowthrough_atr * atr:
                 self.log(f"BLOWTHROUGH EXIT at {current_price:.2f} (stop {self.stop_price:.2f})")
                 self._exit_trade(reason="BLOWTHROUGH_STOP", exit_price=current_price)
@@ -507,7 +720,11 @@ class PremarketRetestStrategy(bt.Strategy):
             if not self.t1_hit and bar_low <= self.target_hod_lod:
                 t1_price = self.target_hod_lod
                 self.t1_hit = True
-                trim_size = self.contracts_open // 2
+                contracts_before = self.contracts_open
+                trim_size = max(
+                    1, int(round(contracts_before * self.p.t1_trim_fraction))
+                )
+                trim_size = min(trim_size, max(0, contracts_before - 1))
                 if trim_size > 0:
                     pts_t1 = self.entry_price - t1_price
                     res_t1 = self.options_model.calculate_option_pnl(
@@ -517,7 +734,11 @@ class PremarketRetestStrategy(bt.Strategy):
                     self.trimmed_contracts += trim_size
                     self.contracts_open -= trim_size
                     self.trim_time = current_time
-                    self.log(f"TRIM 50% BANKED at {t1_price:.2f} (+${res_t1['net_pnl']:.2f})! Stop -> Breakeven {self.entry_price:.2f}")
+                    self.log(
+                        f"TRIM {trim_size}/{contracts_before} BANKED at "
+                        f"{t1_price:.2f} (+${res_t1['net_pnl']:.2f})! "
+                        f"Stop -> Breakeven {self.entry_price:.2f}"
+                    )
                 self.stop_price = self.entry_price
 
             if self.t1_hit and bar_low <= self.target_t2:
@@ -526,8 +747,7 @@ class PremarketRetestStrategy(bt.Strategy):
                 return
 
             if self.t1_hit:
-                trail_level = min(self.data5m.high[0] + 0.03, self.ema9[0] + 0.08)
-                trail_level = min(trail_level, self.entry_price)
+                trail_level = min(self.data5m.high[0] + 0.03, self.entry_price)
                 if trail_level < self.stop_price:
                     self.stop_price = trail_level
 
@@ -567,14 +787,23 @@ class PremarketRetestStrategy(bt.Strategy):
         is_overall_winner = total_net_pnl > 0.0
 
         setup_label = "A_PLUS_CONFLUENCE" if self.is_confluence_a_plus else self.setup_type.value
-        setup_failed = reason in ("5M_CLOSE_STOP", "BLOWTHROUGH_STOP", "MAX_LOSS_CAP", "STOP_LOSS")
+        setup_failed = reason in (
+            "5M_CLOSE_STOP",
+            "BLOWTHROUGH_STOP",
+            "HARD_STOP",
+            "MAX_LOSS_CAP",
+            "STOP_LOSS",
+        )
 
-        # R-multiple uses the *initial* stop, never the post-trim breakeven or
-        # trailing stop. This keeps the denominator stable across trades.
+        # R-multiple uses the real dollar risk captured at entry, never the
+        # post-trim breakeven or trailing stop.
         initial_stop = self.initial_stop_price or self.stop_price
         initial_stop_dist = abs(self.entry_price - initial_stop)
-        planned_risk = (
-            initial_stop_dist * 100.0 * self.options_model.contract_delta * self.p.contracts
+        planned_risk = self.planned_risk_dollars or (
+            (self.initial_risk_points or initial_stop_dist)
+            * 100.0
+            * self.options_model.contract_delta
+            * (self.active_contracts or self.p.contracts)
         )
         r_multiple = (total_net_pnl / planned_risk) if planned_risk > 0 else 0.0
 
@@ -586,9 +815,15 @@ class PremarketRetestStrategy(bt.Strategy):
             "setup_type": setup_label,
             "entry_price": self.entry_price,
             "exit_price": exit_price,
+            "contracts": self.active_contracts or self.p.contracts,
             "initial_stop_price": round(initial_stop, 2),
+            "hard_stop_price": round(self.hard_stop_price, 2),
+            "initial_risk_points": round(self.initial_risk_points, 2),
+            "planned_risk_dollars": round(planned_risk, 2),
             "final_stop_price": round(self.stop_price, 2),
             "underlying_points": pts_runner,
+            "mfe_points": round(self.mfe_points, 2),
+            "mae_points": round(self.mae_points, 2),
             "hold_minutes": round(hold_time_minutes, 1),
             "is_winner": is_overall_winner,
             "setup_failed": setup_failed,
@@ -598,7 +833,7 @@ class PremarketRetestStrategy(bt.Strategy):
             "runner_net_pnl": round(runner_net_pnl, 2),
             "option_net_pnl": round(total_net_pnl, 2),
             "total_friction": round(total_friction, 2),
-            "r_multiple": round(r_multiple, 2)
+            "r_multiple": round(r_multiple, 2),
         }
         self.trade_records.append(record)
 
@@ -613,5 +848,11 @@ class PremarketRetestStrategy(bt.Strategy):
         self.contracts_open = 0
         self.trimmed_contracts = 0
         self.trim_pnl_banked = 0.0
+        self.active_contracts = 0
+        self.hard_stop_price = 0.0
+        self.initial_risk_points = 0.0
+        self.planned_risk_dollars = 0.0
+        self.mfe_points = 0.0
+        self.mae_points = 0.0
 
         self.log(f"TRADE CLOSED [{reason}]: Total Net=${total_net_pnl:.2f} (Trim=${record['banked_trim_pnl']} + Runner=${record['runner_net_pnl']}) | R={record['r_multiple']}R")

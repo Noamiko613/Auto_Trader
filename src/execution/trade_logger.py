@@ -54,7 +54,12 @@ class TradeRecord:
     target_t1: float
     target_t2: float
     capital_invested: float
-    initial_stop_price: float = 0.0  # Original stop before any trailing; used for R-multiple
+    initial_stop_price: float = 0.0  # Original thesis stop before any trailing
+    initial_risk_points: float = 0.0  # Real risk unit (ATR/1R), not the thesis stop
+    hard_stop_price: float = 0.0      # Capital-protection stop at entry -/+ 1R
+    planned_risk_dollars: float = 0.0  # Dollar risk used for R-multiples
+    retest_low: float = 0.0
+    retest_high: float = 0.0
 
     # Trim Details
     trimmed: bool = False
@@ -72,6 +77,7 @@ class TradeRecord:
     exit_reason: Optional[str] = None
     detailed_exit_reason: Optional[str] = None
     remaining_qty_exited: int = 0
+    final_exit_qty: int = 0
     runner_pnl: float = 0.0
 
     # Performance / Outcomes
@@ -84,6 +90,10 @@ class TradeRecord:
     return_pct: float = 0.0
     hold_duration_minutes: float = 0.0
     r_multiple: float = 0.0
+    mfe_points: float = 0.0
+    mae_points: float = 0.0
+    mfe_option_price: float = 0.0
+    mae_option_price: float = 0.0
 
     # Decision Timeline
     events: List[Dict[str, Any]] = field(default_factory=list)
@@ -146,11 +156,14 @@ class TradeLogger:
             "trade_id", "trade_number", "date", "symbol", "direction", "contract_symbol",
             "setup_type", "status", "result", "setup_failed", "entry_time", "entry_underlying_price",
             "entry_option_price", "initial_contracts", "capital_invested", "retest_level",
-            "stop_price", "initial_stop_price", "target_t1", "target_t2", "entry_reason", "trimmed", "trim_time",
+            "retest_low", "retest_high", "stop_price", "initial_stop_price",
+            "initial_risk_points", "hard_stop_price", "planned_risk_dollars",
+            "target_t1", "target_t2", "entry_reason", "trimmed", "trim_time",
             "trim_underlying_price", "trim_option_price", "trim_qty", "banked_trim_pnl",
             "trim_reason", "exit_time", "exit_underlying_price", "exit_option_price",
             "exit_reason", "underlying_points", "runner_pnl", "total_net_pnl",
-            "return_pct", "hold_duration_minutes", "r_multiple"
+            "return_pct", "hold_duration_minutes", "r_multiple",
+            "mfe_points", "mae_points", "mfe_option_price", "mae_option_price", "final_exit_qty"
         ]
         try:
             tmp_path = self.csv_log_path + ".tmp"
@@ -225,7 +238,12 @@ class TradeLogger:
         stop_price: float,
         target_t1: float,
         target_t2: float,
-        initial_stop_price: Optional[float] = None
+        initial_stop_price: Optional[float] = None,
+        initial_risk_points: float = 0.0,
+        hard_stop_price: float = 0.0,
+        planned_risk_dollars: float = 0.0,
+        retest_low: float = 0.0,
+        retest_high: float = 0.0,
     ) -> str:
         """
         Logs a new trade entry decision.
@@ -252,7 +270,12 @@ class TradeLogger:
                 "stop_price": stop_price,
                 "target_t1": target_t1,
                 "target_t2": target_t2,
-                "retest_level": retest_level
+                "retest_level": retest_level,
+                "initial_risk_points": initial_risk_points,
+                "hard_stop_price": hard_stop_price,
+                "planned_risk_dollars": planned_risk_dollars,
+                "retest_low": retest_low,
+                "retest_high": retest_high,
             }
         )
 
@@ -273,6 +296,11 @@ class TradeLogger:
             retest_level=round(retest_level, 2),
             stop_price=round(stop_price, 2),
             initial_stop_price=round(initial_stop_price if initial_stop_price is not None else stop_price, 2),
+            initial_risk_points=round(initial_risk_points, 2),
+            hard_stop_price=round(hard_stop_price, 2),
+            planned_risk_dollars=round(planned_risk_dollars, 2),
+            retest_low=round(retest_low, 2),
+            retest_high=round(retest_high, 2),
             target_t1=round(target_t1, 2),
             target_t2=round(target_t2, 2),
             capital_invested=round(capital, 2),
@@ -365,7 +393,12 @@ class TradeLogger:
         exit_reason: str,
         detailed_exit_reason: str,
         runner_pnl: float,
-        remaining_qty: int
+        remaining_qty: int,
+        final_exit_qty: int = 0,
+        mfe_points: float = 0.0,
+        mae_points: float = 0.0,
+        mfe_option_price: float = 0.0,
+        mae_option_price: float = 0.0,
     ):
         """
         Logs the final trade exit decision, calculates complete financial results,
@@ -381,7 +414,12 @@ class TradeLogger:
         trade.exit_reason = exit_reason
         trade.detailed_exit_reason = detailed_exit_reason
         trade.remaining_qty_exited = remaining_qty
+        trade.final_exit_qty = final_exit_qty or remaining_qty
         trade.runner_pnl = round(runner_pnl, 2)
+        trade.mfe_points = round(mfe_points, 2)
+        trade.mae_points = round(mae_points, 2)
+        trade.mfe_option_price = round(mfe_option_price, 2)
+        trade.mae_option_price = round(mae_option_price, 2)
 
         # Total Net PnL = Banked Trim PnL + Runner PnL
         trade.total_net_pnl = round(trade.banked_trim_pnl + runner_pnl, 2)
@@ -419,32 +457,41 @@ class TradeLogger:
         trade.setup_failed = str(exit_reason).upper() in {
             "STOP_LOSS",
             "BLOWTHROUGH_STOP",
+            "HARD_STOP",
             "MAX_LOSS_CAP",
             "5M_CLOSE_STOP",
         }
 
         trade.status = "CLOSED"
 
-        # R-Multiple estimation — anchored to INITIAL stop risk, not post-trim breakeven stop
-        # FIX #5: Use initial_stop_price (never modified after entry), remove max(10.0,...) floor
-        initial_stop_dist = abs(trade.entry_underlying_price - trade.initial_stop_price)
-        if initial_stop_dist > 0:
-            planned_dollar_risk = initial_stop_dist * 100.0 * 0.80 * trade.initial_contracts
-            trade.r_multiple = round(trade.total_net_pnl / planned_dollar_risk, 2)
+        # R-Multiple is anchored to the REAL dollar risk captured at entry.
+        # Falling back to the thesis stop keeps old journals readable, but new
+        # trades never divide by a fictional $0.10 stop again.
+        if trade.planned_risk_dollars > 0:
+            trade.r_multiple = round(trade.total_net_pnl / trade.planned_risk_dollars, 2)
         else:
-            trade.r_multiple = 0.0
+            initial_stop_dist = abs(trade.entry_underlying_price - trade.initial_stop_price)
+            risk_points = trade.initial_risk_points or initial_stop_dist
+            planned_dollar_risk = (
+                risk_points * 100.0 * 0.80 * trade.initial_contracts
+            )
+            if planned_dollar_risk > 0:
+                trade.r_multiple = round(trade.total_net_pnl / planned_dollar_risk, 2)
+            else:
+                trade.r_multiple = 0.0
 
+        exit_qty = trade.final_exit_qty
         exit_event = TradeEvent(
             timestamp=exit_time.strftime("%Y-%m-%d %H:%M:%S"),
             event_type="EXIT",
             description=(
-                f"EXIT: Sold {remaining_qty}x {trade.contract_symbol} @ ${exit_option_price:.2f} "
+                f"EXIT: Sold {exit_qty}x {trade.contract_symbol} @ ${exit_option_price:.2f} "
                 f"(Underlying ${exit_underlying_price:.2f}). Reason: {exit_reason} ({detailed_exit_reason}). "
                 f"Runner PnL: {format_dollar_pnl(runner_pnl)} | Total Net Trade PnL: {format_dollar_pnl(trade.total_net_pnl)}"
             ),
             underlying_price=exit_underlying_price,
             option_price=exit_option_price,
-            qty=remaining_qty,
+            qty=exit_qty,
             pnl=runner_pnl,
             details={
                 "exit_reason": exit_reason,
@@ -490,10 +537,12 @@ class TradeLogger:
             f"  • Underlying Price:  ${trade.entry_underlying_price:.2f} (Fill)",
             f"  • Option Fill Price: ${trade.entry_option_price:.2f} (${trade.entry_option_price*100:.2f}/contract)",
             f"  • Capital Invested:  ${trade.capital_invested:,.2f} total",
-            f"  • Initial Stop:      ${trade.initial_stop_price:.2f} (planning / R basis)",
+            f"  • Thesis Stop:       ${trade.initial_stop_price:.2f} (level -/+ buffer)",
+            f"  • Hard 1R Stop:      ${trade.hard_stop_price:.2f} (capital protection)",
+            f"  • Risk Unit (1R):    ${trade.initial_risk_points:.2f} pts | Planned Risk: {format_dollar_pnl(-trade.planned_risk_dollars)}",
             f"  • Current Stop:      ${trade.stop_price:.2f}",
-            f"  • Target 1 (50%):    ${trade.target_t1:.2f} (Morning HOD/LOD)",
-            f"  • Target 2 (Runner): ${trade.target_t2:.2f} (1.5x Premarket Range Extension)",
+            f"  • Target 1 (Trim):   ${trade.target_t1:.2f} (Morning HOD/LOD)",
+            f"  • Target 2 (Runner): ${trade.target_t2:.2f} (2-3R / premarket extension)",
             "",
             "  -- POSITION LIFECYCLE & DECISION TIMELINE --"
         ]
@@ -520,6 +569,9 @@ class TradeLogger:
                 f"  • Underlying Exit:   ${trade.exit_underlying_price:.2f} (Move: {trade.underlying_points:+.2f} pts)",
                 f"  • Option Exit Price: ${trade.exit_option_price:.2f}",
                 f"  • Setup Failed:      {'YES' if trade.setup_failed else 'NO'}",
+                f"  • Timing:            {trade.hold_duration_minutes/60:.1f} hours",
+                f"  • MFE / MAE:         +{trade.mfe_points:.2f} / -{trade.mae_points:.2f} pts",
+                f"  • Option MFE / MAE:  ${trade.mfe_option_price:.2f} / ${trade.mae_option_price:.2f}",
                 f"  • Hold Duration:     {trade.hold_duration_minutes:.1f} minutes",
                 f"  • Banked Trim P&L:   {format_dollar_pnl(trade.banked_trim_pnl)}",
                 f"  • Runner P&L:        {format_dollar_pnl(trade.runner_pnl)}",

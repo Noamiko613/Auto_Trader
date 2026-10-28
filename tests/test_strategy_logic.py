@@ -104,6 +104,10 @@ def test_confluence_setup_classification():
     cerebro.addstrategy(
         PremarketRetestStrategy,
         min_pm_range_mult=0.1,
+        entry_window_start=datetime.time(9, 35),
+        min_relative_volume=0.0,
+        rejection_buffer_atr=0.0,
+        require_rejection_candle=False,
         print_log=False
     )
 
