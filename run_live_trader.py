@@ -9,13 +9,24 @@ import os
 import sys
 import time
 import signal
+import atexit
 import datetime
 import argparse
+import subprocess
 from typing import Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 import pandas as pd
 from dotenv import load_dotenv
+
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - Windows production path
+    msvcrt = None
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - POSIX fallback
+    fcntl = None
 
 # Ensure project root is in sys.path
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -33,6 +44,77 @@ RTH_CLOSE = datetime.time(16, 0)
 
 # Global flag for clean exit
 RUNNING = True
+_LOCK_HANDLE = None
+
+
+def code_version() -> str:
+    """Return the checked-out commit so the log proves which code is running."""
+    try:
+        return subprocess.check_output(
+            ["git", "describe", "--always", "--dirty"],
+            cwd=PROJECT_ROOT,
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except Exception:
+        return "unknown"
+
+
+def acquire_instance_lock(log_file: str):
+    """Hold an OS-level lock for the life of this process.
+
+    Two daemons polling the same Alpaca account can both submit orders and
+    corrupt the journal. The lock is released automatically by the OS even if
+    the process is force-killed, so a stale lock cannot block tomorrow's run.
+    """
+    global _LOCK_HANDLE
+    lock_path = os.path.join(os.path.dirname(log_file) or ".", "trader.lock")
+    fh = open(lock_path, "a+", encoding="utf-8")
+    try:
+        fh.seek(0)
+        if msvcrt is not None:
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        other_pid = ""
+        try:
+            fh.seek(0)
+            other_pid = fh.read().strip()
+        except OSError:
+            pass
+        finally:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        return False, other_pid
+    fh.seek(0)
+    fh.truncate()
+    fh.write(str(os.getpid()))
+    fh.flush()
+    _LOCK_HANDLE = fh
+    atexit.register(release_instance_lock)
+    return True, str(os.getpid())
+
+
+def release_instance_lock():
+    global _LOCK_HANDLE
+    if _LOCK_HANDLE is None:
+        return
+    try:
+        _LOCK_HANDLE.seek(0)
+        if msvcrt is not None:
+            msvcrt.locking(_LOCK_HANDLE.fileno(), msvcrt.LK_UNLCK, 1)
+        elif fcntl is not None:
+            fcntl.flock(_LOCK_HANDLE.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    try:
+        _LOCK_HANDLE.close()
+    except OSError:
+        pass
+    _LOCK_HANDLE = None
 
 
 def signal_handler(signum, frame):
@@ -208,6 +290,15 @@ def run_trader(
 
     os.makedirs(os.path.dirname(log_file), exist_ok=True)
 
+    locked, other_pid = acquire_instance_lock(log_file)
+    if not locked:
+        print(
+            "[!] Another Auto_Trader daemon is already running"
+            f"{f' (PID {other_pid})' if other_pid else ''}. Exiting so two "
+            "processes cannot trade the same account."
+        )
+        return
+
     def log(msg: str):
         ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         line = f"[{ts}] {msg}"
@@ -236,6 +327,21 @@ def run_trader(
     print(f"Log Output:    {log_file}")
     print(f"Trade Journal: logs/trade_log.txt (JSON: logs/trades.json)")
     print("=" * 75 + "\n")
+
+    log(
+        "STARTUP "
+        f"code={code_version()} "
+        f"mode={'dry-run' if dry_run else ('paper' if paper else 'live')} "
+        f"symbols={','.join(symbols)} contract_mode={contract_mode} "
+        f"risk_budget={risk_budget} max_contracts={max_contracts} "
+        f"entry_start={entry_start.strftime('%H:%M')} min_t1_r={min_t1_r} "
+        f"trim={trim_fraction:.4f} t2={t2_min_r}-{t2_max_r} "
+        f"rel_vol={min_relative_volume} max_chase_atr={max_entry_distance_atr} "
+        f"rejection_candle={require_rejection_candle} "
+        f"index_trend={require_index_trend} "
+        f"max_spread={max_option_spread}/{max_option_spread_pct} "
+        f"min_oi={min_option_open_interest}"
+    )
 
     if not dry_run and not is_alpaca_configured():
         print("[!] ERROR: Alpaca API credentials not configured in .env.")
