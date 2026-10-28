@@ -35,19 +35,29 @@ Do not regress these without an explicit user decision:
 - **Retest** requires an actual wick touch of the level, penetration capped, and
   a close back on the breakout side.
 - **Initial stop** is always `level - 0.05` (LONG) / `level + 0.05` (SHORT).
-  Never on the wrong side.
+  Never on the wrong side. This is the thesis stop.
+- **Real risk unit (1R)** is `max(0.5 × ATR, |entry − thesis_stop| + 0.25,
+  0.20)`. A separate hard stop sits at `entry ± 1R` and is active only before
+  T1. It caps gap/spread/stop-overshoot losses without replacing the thesis
+  stop or the 5-minute-close stop.
+- **Sizing** is `qty = floor(risk_budget / (1R × 100 × delta))`, capped by
+  `max_contracts`. If even one contract exceeds the budget, skip the trade.
+  `risk_budget=0` preserves the legacy fixed-contract mode for tests.
 - **Pre-T1 stop trigger** is the first completed 5-minute close through the
   stop. Wicks do not stop the trade out.
 - **Blow-through backup**: an intrabar breach deeper than `0.5 × ATR` beyond the
   stop exits immediately (gap protection).
-- **T1** trims 50% on the first bar extreme that prints the session HOD/LOD,
-  not on a close. Stop then moves to breakeven.
-- **Runner** trails the prior completed 5-minute low (long) / high (short), with
-  a 9-EMA assist, never below/above breakeven.
+- **T1** trims the configured fraction (default 1/3) on the first bar extreme
+  that prints the session HOD/LOD, not on a close. Stop then moves to
+  breakeven. The setup is skipped if T1 is closer than `1.5R` from entry.
+- **Runner** trails the prior completed 5-minute low (long) / high (short),
+  never below/above breakeven. The 9-EMA assist is no longer mixed into the
+  primary trail.
 - **T2** closes the runner at the HOD/LOD plus `0.5 × premarket range`
-  (the "1.5× range extension" from the level).
+  (the "1.5× range extension" from the level), clamped into a `2R–3R` band.
 - **No 30-minute forced exit.** Hold to the 15:30 ET flatten.
-- **Entry window** is 09:35–11:00 ET, evaluated on the bar's *end* time.
+- **Entry window** is 09:45–11:00 ET in the live daemon (09:35 remains the
+  engine default for tests), evaluated on the bar's *end* time.
 - **Discipline**: one position at a time, global max 2 entries/day, and a
   lockout after any losing trade or failed setup. A stop-out is a failed setup
   even if a T1 trim left total PnL positive.
@@ -56,7 +66,13 @@ Do not regress these without an explicit user decision:
   `start_trader.bat` passes no args and the user explicitly restored that
   default. The spec-recommended focused run is `--symbols QQQ SPY`.
 - **Fills**: a submitted order is not a filled order. Require `filled_qty > 0`;
-  cancel any unfilled remainder and re-check once after cancel.
+  cancel any unfilled remainder and re-check once after cancel. Buys are
+  marketable limit orders at the ask, sells at the bid, with one more
+  aggressive retry; market orders only when no quote exists. Reject contracts
+  outside the spread/OI caps instead of paying an unbounded spread.
+- **ATR**: seed from the prior session's completed 5-minute bars so the opening
+  candle cannot act as a fake ATR(14). Cap ATR at 3% of price. VWAP/EMA stay
+  strictly current-session.
 - **Restarts**: reconcile broker positions and rehydrate daily counters before
   accepting new signals. Seed history in `warmup=True` so restarts do not create
   retroactive trades. Stale bars may manage an open position but may not open a
@@ -86,7 +102,7 @@ Do not regress these without an explicit user decision:
 .venv\Scripts\python.exe -m py_compile run_live_trader.py src/execution/live_engine.py src/execution/alpaca_executor.py src/execution/trade_logger.py src/strategy/premarket_retest.py
 ```
 
-Expected: all tests pass (18 as of the execution-fixes commit).
+Expected: all tests pass (29 as of the profitability-fixes commit).
 
 Known pre-existing issue: running bare `pytest -q` from the repo root also
 collects `test_optimized_portfolio.py`, which needs
@@ -95,17 +111,25 @@ Use `pytest tests -q` unless the data is present.
 
 ## Current work state
 
-- Branch: `feature/execution-fixes`
-- Commit: `2e85cc5 fix(live): enforce spec-compliant retest execution and risk rules`
-- Default universe was restored to the original 11-symbol list at the user's
-  request; use `--symbols QQQ SPY` for the spec-focused universe.
+- Branch: `feature/profitability-fixes`
+- Commit: `8d1f185 feat(execution): add real risk sizing, cost filters, and MFE/MAE tracking`
+- The live launcher (`run_live_trader.py`) opts into the profitability package:
+  `risk_budget=200`, `max_contracts=3`, `entry_start=09:45`, `min_t1_r=1.5`,
+  trim `1/3`, T2 `2R–3R`, relative volume `1.5x`, rejection candle on, index
+  trend on, option spread caps `$0.15` / `0.75%`, min OI `100`. All are CLI
+  flags; engine defaults keep the older behavior for unit tests.
+- Default universe remains the original 11-symbol list at the user's request;
+  use `--symbols QQQ SPY` for the spec-focused universe.
 - `to_do.md` is deliberately left untracked (user's review document).
 - The room-to-target filter is `MIN_ROOM_TO_TARGET_ATR = 0.5`. Decision:
   keep it. The oct-21 trades had $0.38–$0.98 of room and would not have been
   blocked; a shallow synthetic breakout was the only case it rejected. It now
   logs `WAITING for room:` once per setup instead of silently doing nothing.
-- Next validation step: paper-trade one session with Alpaca to confirm fill
-  polling, partial fills, and restart reconciliation in the real API.
+- Next validation step: paper-trade one session with `--symbols QQQ SPY` to
+  measure fill quality, partial fills, spread/OI filter behavior, restart
+  reconciliation, and realized R-multiples. The 10-trade sample was too small
+  to prove an edge; the code now removes the old loss mechanics, but
+  profitability still needs live paper evidence.
 
 ## Working agreements / lessons
 
@@ -113,7 +137,9 @@ Use `pytest tests -q` unless the data is present.
 - Fix logic, not just log text. If the operator cannot tell why the bot did not
   trade, add a one-time reason log.
 - Keep execution state per symbol and per session; never let a multi-day buffer
-  contaminate VWAP/EMA/ATR or the 5m resample.
+  contaminate VWAP/EMA or the 5m resample. ATR is the one deliberate exception:
+  it is seeded from the prior session's completed 5m bars and then updated only
+  with current-session bars.
 - Prefer completed bars and explicit timestamps over "latest" lookups.
 - When behavior changes, add a regression test that fails on the old behavior.
 - Do not commit `to_do.md` or generated logs unless the user asks.
