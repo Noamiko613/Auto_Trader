@@ -269,7 +269,8 @@ def render_dashboard(
         print(f" DAEMON: ACTIVE | last log {daemon.get('last_seen')}")
         running_code = daemon.get("code", "")
         current_code = workspace_code()
-        print(f"   Code: {running_code or 'unknown'} | {code_state(running_code, current_code)}")
+        print(f"   Running code: {running_code or 'unknown'}")
+        print(f"   Workspace:    {current_code} | {code_state(running_code, current_code)}")
         cfg = daemon.get("config", {})
         if cfg:
             print(
