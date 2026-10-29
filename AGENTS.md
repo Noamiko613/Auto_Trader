@@ -102,7 +102,7 @@ Do not regress these without an explicit user decision:
 .venv\Scripts\python.exe -m py_compile run_live_trader.py src/execution/live_engine.py src/execution/alpaca_executor.py src/execution/trade_logger.py src/strategy/premarket_retest.py
 ```
 
-Expected: all tests pass (29 as of the profitability-fixes commit).
+Expected: all tests pass (31 as of `9ef6288`).
 
 Known pre-existing issue: running bare `pytest -q` from the repo root also
 collects `test_optimized_portfolio.py`, which needs
@@ -112,11 +112,21 @@ Use `pytest tests -q` unless the data is present.
 ## Current work state
 
 - Branch: `feature/profitability-fixes`
-- Commit: `0566150 fix(daemon): log running config and prevent duplicate instances`
+- Latest execution/status commit:
+  `9ef6288 fix(status): show running and workspace code separately`
 - Every daemon start writes a `STARTUP code=<git> ...` line to
   `logs/live_trader.log` with the checked-out commit and the active risk,
   target, filter, and option-cost settings. After any deploy, confirm that line
   before trusting the run.
+- `python run_live_trader.py` now works under the plain global interpreter:
+  it loads the project-root `.env`, imports backtrader-backed feeds lazily, and
+  writes ET log timestamps. `--version` prints the checked-out commit. A second
+  daemon still refuses to start and now prints the running daemon's STARTUP
+  line so it is obvious which code is already active.
+- `python check_status.py` defaults to a 15-second refresh, uses the project
+  root's account/journal, and shows the daemon's running code beside the
+  workspace code. It reads the latest heartbeat only after the most recent
+  STARTUP line, so a previous process's heartbeat is not shown as live.
 - `run_live_trader.py` holds `logs/trader.lock` for the life of the process; a
   second daemon exits instead of submitting duplicate orders. The OS releases
   the lock on crash or force-kill.
