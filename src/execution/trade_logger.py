@@ -10,8 +10,16 @@ import sys
 import json
 import csv
 import datetime
+from zoneinfo import ZoneInfo
 from typing import Dict, List, Optional, Any
 from dataclasses import dataclass, field, asdict, fields
+
+ET_TZ = ZoneInfo("America/New_York")
+
+
+def market_today() -> datetime.date:
+    """Today's date in the market timezone, not the operator's local zone."""
+    return datetime.datetime.now(ET_TZ).date()
 
 
 def format_dollar_pnl(val: float) -> str:
@@ -588,16 +596,24 @@ class TradeLogger:
         lines.append("=" * 100)
         return "\n".join(lines)
 
+    @staticmethod
+    def _trade_day(trade: TradeRecord) -> str:
+        """The day a trade's result belongs to (exit day for closed trades)."""
+        if trade.status == "CLOSED" and trade.exit_time:
+            return trade.exit_time[:10]
+        return trade.date
+
     def get_stats(self, today_only: bool = False) -> Dict[str, Any]:
         """Calculates win rate, PnL, profit factor, and trade counts."""
-        today_str = datetime.date.today().strftime("%Y-%m-%d")
+        today_str = market_today().strftime("%Y-%m-%d")
         trades = list(self.trades.values())
         if today_only:
-            trades = [t for t in trades if t.date == today_str]
+            trades = [t for t in trades if self._trade_day(t) == today_str]
 
         closed = [t for t in trades if t.status == "CLOSED"]
         wins = [t for t in closed if t.result == "WIN"]
         losses = [t for t in closed if t.result == "LOSS"]
+        breakevens = [t for t in closed if t.result == "BREAKEVEN"]
         open_trades = [t for t in trades if t.status == "OPEN"]
 
         total_pnl = sum(t.total_net_pnl for t in closed)
@@ -612,6 +628,7 @@ class TradeLogger:
             "open": len(open_trades),
             "wins": len(wins),
             "losses": len(losses),
+            "breakeven": len(breakevens),
             "win_rate": win_rate,
             "total_pnl": total_pnl,
             "win_pnl": win_pnl,
@@ -622,9 +639,9 @@ class TradeLogger:
 
     def get_recent_trades(self, limit: int = 10, today_only: bool = False) -> List[TradeRecord]:
         """Returns the most recent trades in descending order."""
-        today_str = datetime.date.today().strftime("%Y-%m-%d")
+        today_str = market_today().strftime("%Y-%m-%d")
         trades = list(self.trades.values())
         if today_only:
-            trades = [t for t in trades if t.date == today_str]
+            trades = [t for t in trades if self._trade_day(t) == today_str]
         trades.sort(key=lambda t: t.trade_number, reverse=True)
         return trades[:limit]

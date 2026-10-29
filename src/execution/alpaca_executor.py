@@ -49,6 +49,7 @@ class AlpacaOptionsExecutor:
             "cash": float(acc.cash) if acc.cash else 0.0,
             "portfolio_value": float(acc.portfolio_value) if acc.portfolio_value else 0.0,
             "buying_power": float(acc.buying_power) if acc.buying_power else 0.0,
+            "options_buying_power": float(getattr(acc, "options_buying_power", 0) or 0.0),
             "pattern_day_trader": getattr(acc, "pattern_day_trader", False)
         }
 

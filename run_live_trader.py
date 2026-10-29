@@ -33,6 +33,10 @@ PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+# Load .env from the project root, not from whatever directory the operator
+# happened to be in when launching the script.
+load_dotenv(os.path.join(PROJECT_ROOT, ".env"))
+
 from src.execution.live_engine import LiveTradingEngine
 from src.execution.alpaca_executor import AlpacaOptionsExecutor
 from src.data_feed.alpaca_feed import get_alpaca_clients, is_alpaca_configured
@@ -58,6 +62,18 @@ def code_version() -> str:
         ).strip()
     except Exception:
         return "unknown"
+
+
+def last_startup_line(log_file: str) -> str:
+    """Return the most recent STARTUP line, if the log has one."""
+    try:
+        with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+            for line in reversed(f.readlines()[-500:]):
+                if "STARTUP " in line:
+                    return line.strip()
+    except OSError:
+        pass
+    return ""
 
 
 def acquire_instance_lock(log_file: str):
@@ -297,18 +313,26 @@ def run_trader(
             f"{f' (PID {other_pid})' if other_pid else ''}. Exiting so two "
             "processes cannot trade the same account."
         )
+        running = last_startup_line(log_file)
+        if running:
+            print(f"    Running daemon: {running}")
+        else:
+            print("    Running daemon version is unknown; stop it and restart to load the current code.")
+        print("    Stop the existing daemon first, then run this command again.")
         return
 
     def log(msg: str):
-        ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        ts = now_et().strftime("%Y-%m-%d %H:%M:%S")
         line = f"[{ts}] {msg}"
         print(line, flush=True)
         with open(log_file, "a", encoding="utf-8") as f:
             f.write(line + "\n")
 
+    version = code_version()
     print("\n" + "=" * 75)
-    print("      🚀 AUTO_TRADER LIVE BACKGROUND OPTIONS DAEMON")
+    print("      AUTO_TRADER LIVE BACKGROUND OPTIONS DAEMON")
     print("=" * 75)
+    print(f"Code Version:  {version}")
     print(f"Mode:          {'DRY RUN (Simulated)' if dry_run else ('ALPACA PAPER TRADING' if paper else 'LIVE BROKER')}")
     print(f"Symbols:       {symbols}")
     if contract_mode.lower() == "itm":
@@ -319,9 +343,9 @@ def run_trader(
         mode_detail = "ATM options"
     print(f"Contract Mode: {contract_mode.upper()} ({mode_detail})")
     print(f"Poll Interval: {poll_interval}s")
-    print(f"Entry Window:  {entry_start.strftime('%H:%M')}–11:00 ET")
+    print(f"Entry Window:  {entry_start.strftime('%H:%M')}-11:00 ET")
     print(f"Risk Budget:   ${risk_budget:,.0f}/trade | Max Contracts: {max_contracts}")
-    print(f"Targets:       T1 >= {min_t1_r:.1f}R | T2 {t2_min_r:.1f}–{t2_max_r:.1f}R | Trim {trim_fraction*100:.0f}%")
+    print(f"Targets:       T1 >= {min_t1_r:.1f}R | T2 {t2_min_r:.1f}-{t2_max_r:.1f}R | Trim {trim_fraction*100:.0f}%")
     print(f"Filters:       RelVol {min_relative_volume:.1f}x | Rejection candle {require_rejection_candle} | Index trend {require_index_trend}")
     print(f"Option Costs:  max spread ${max_option_spread:.2f} / {max_option_spread_pct*100:.2f}% | min OI {min_option_open_interest}")
     print(f"Log Output:    {log_file}")
@@ -330,7 +354,7 @@ def run_trader(
 
     log(
         "STARTUP "
-        f"code={code_version()} "
+        f"code={version} "
         f"mode={'dry-run' if dry_run else ('paper' if paper else 'live')} "
         f"symbols={','.join(symbols)} contract_mode={contract_mode} "
         f"risk_budget={risk_budget} max_contracts={max_contracts} "
@@ -422,7 +446,7 @@ def run_trader(
                     st = engine.assets[s]
                     pos = f"IN_POS({st.direction.value})" if st.state.value == "IN_POSITION" else st.state.value
                     active_states.append(f"{s}:{pos}")
-                log(f"HEARTBEAT [{status_str}] — States: {' | '.join(active_states)}")
+                log(f"HEARTBEAT [{status_str}] - States: {' | '.join(active_states)}")
 
             # Ingest every completed bar since the last one we processed. This
             # prevents missed minutes (and missed stops) if a poll is late or
@@ -480,6 +504,11 @@ def run_trader(
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Auto_Trader Live Background Daemon")
     parser.add_argument(
+        "--version",
+        action="version",
+        version=f"Auto_Trader {code_version()}",
+    )
+    parser.add_argument(
         "--symbols",
         nargs="+",
         default=["QQQ", "AMD", "AAPL", "SPY", "TSLA", "NVDA", "GOOGL", "AMZN", "META", "ORCL", "MSFT"],
@@ -506,6 +535,10 @@ if __name__ == "__main__":
     parser.add_argument("--min-option-oi", type=int, default=100, help="Minimum option open interest (default: 100)")
 
     args = parser.parse_args()
+
+    # All logs and journals are project-relative. Running from another folder
+    # should still use this repo's code, .env, and logs.
+    os.chdir(PROJECT_ROOT)
 
     try:
         entry_start = datetime.datetime.strptime(args.entry_start, "%H:%M").time()
