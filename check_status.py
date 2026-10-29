@@ -98,6 +98,8 @@ def get_daemon_status(log_path: str = LOG_PATH) -> dict:
     startup = None
     recent_activity = []
 
+    # Walk backwards from the newest line. Stop at the most recent STARTUP so
+    # a heartbeat from a previous process is never shown as the current state.
     for line in reversed(lines):
         dt, text = parse_log_line(line)
         if dt is not None and latest_dt is None:
@@ -106,6 +108,7 @@ def get_daemon_status(log_path: str = LOG_PATH) -> dict:
             heartbeat = text
         if "STARTUP " in text and startup is None:
             startup = text
+            break
         if len(recent_activity) < 5 and "HEARTBEAT" not in text:
             recent_activity.insert(0, text)
 
@@ -288,6 +291,8 @@ def render_dashboard(
         if daemon.get("latest_heartbeat"):
             hb = daemon["latest_heartbeat"]
             print(f"   State: {hb[hb.index('HEARTBEAT'):] if 'HEARTBEAT' in hb else hb}")
+        else:
+            print("   State: warming up / waiting for first heartbeat")
     elif d_status == "INACTIVE":
         print(f" DAEMON: INACTIVE | last log {daemon.get('last_seen')}")
         print("   Start it with: start_trader.bat")
