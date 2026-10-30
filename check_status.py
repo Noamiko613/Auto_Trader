@@ -61,8 +61,13 @@ def clear_screen():
     os.system("cls" if os.name == "nt" else "clear")
 
 
-def tail_lines(path: str, max_lines: int = 500):
-    """Return the last max_lines lines without loading a huge log forever."""
+def tail_lines(path: str, max_lines: int = 10000):
+    """Return the last max_lines lines without loading a huge log forever.
+
+    The window must be large enough to still contain the latest STARTUP line
+    after a multi-day run. At one heartbeat per minute, 10k lines covers about
+    a week of normal operation.
+    """
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             return list(deque(f, maxlen=max_lines))
