@@ -102,7 +102,7 @@ Do not regress these without an explicit user decision:
 .venv\Scripts\python.exe -m py_compile run_live_trader.py src/execution/live_engine.py src/execution/alpaca_executor.py src/execution/trade_logger.py src/strategy/premarket_retest.py
 ```
 
-Expected: all tests pass (31 as of `9ef6288`).
+Expected: all tests pass (32 as of `1572dc8`).
 
 Known pre-existing issue: running bare `pytest -q` from the repo root also
 collects `test_optimized_portfolio.py`, which needs
@@ -113,7 +113,7 @@ Use `pytest tests -q` unless the data is present.
 
 - Branch: `feature/profitability-fixes`
 - Latest execution/status commit:
-  `9ef6288 fix(status): show running and workspace code separately`
+  `1572dc8 feat(filters): loosen gap and relative-volume gates without touching trade rules`
 - Every daemon start writes a `STARTUP code=<git> ...` line to
   `logs/live_trader.log` with the checked-out commit and the active risk,
   target, filter, and option-cost settings. After any deploy, confirm that line
@@ -135,9 +135,15 @@ Use `pytest tests -q` unless the data is present.
   `8d1f185`; the restart at 12:19 ET is the first run of the new rules.
 - The live launcher (`run_live_trader.py`) opts into the profitability package:
   `risk_budget=200`, `max_contracts=3`, `entry_start=09:45`, `min_t1_r=1.5`,
-  trim `1/3`, T2 `2R–3R`, relative volume `1.5x`, rejection candle on, index
-  trend on, option spread caps `$0.15` / `0.75%`, min OI `100`. All are CLI
-  flags; engine defaults keep the older behavior for unit tests.
+  trim `1/3`, T2 `2R-3R`, relative volume `1.0x`, extreme-gap cap `3.0%`,
+  rejection candle on, index trend on, option spread caps `$0.15` / `0.75%`,
+  min OI `100`. All are CLI flags; engine defaults keep the older behavior for
+  unit tests.
+- Opportunity filters and execution rules are deliberately separate. The gap
+  and relative-volume gates were loosened because they were blocking normal
+  sessions; `--max-gap-pct` and `--min-rel-volume` expose them. The 5-minute
+  confirmation, wick retest, thesis/hard stop, T1/T2, runner trail, sizing, and
+  loss-lockout rules remain strict.
 - Default universe remains the original 11-symbol list at the user's request;
   use `--symbols QQQ SPY` for the spec-focused universe.
 - `to_do.md` is deliberately left untracked (user's review document).
