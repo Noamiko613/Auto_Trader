@@ -446,6 +446,26 @@ def test_cramped_target_logs_once_and_blocks_entry(tmp_path):
 
 
 
+def test_gap_gate_allows_normal_daily_gaps_and_blocks_extreme(tmp_path):
+    engine, messages = make_engine(tmp_path)
+    asset = engine.assets["QQQ"]
+    asset.pmh, asset.pml = 101.0, 100.0
+    asset.prior_close = 100.0
+
+    # A 1.5% open gap is normal and must no longer skip the whole day.
+    engine._evaluate_open_gates(
+        asset, bar("2026-10-30T09:30:00", 101.5, 101.6, 101.4, 101.5)
+    )
+    assert asset.daily_gated is False
+
+    # The guard remains for genuine news gaps above 3%.
+    engine._evaluate_open_gates(
+        asset, bar("2026-10-30T09:31:00", 103.1, 103.2, 103.0, 103.1)
+    )
+    assert asset.daily_gated is True
+    assert any("3.0%" in message for message in messages)
+
+
 # --- Profitability package regressions ---
 
 

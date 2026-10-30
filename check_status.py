@@ -195,6 +195,13 @@ def fmt_money(value: float) -> str:
     return f"+${value:,.2f}" if value >= 0 else f"-${abs(value):,.2f}"
 
 
+def fmt_pct(value) -> str:
+    try:
+        return f"{float(value) * 100:.1f}%"
+    except (TypeError, ValueError):
+        return str(value)
+
+
 def render_dashboard(
     executor: AlpacaOptionsExecutor,
     trade_logger: TradeLogger,
@@ -280,14 +287,17 @@ def render_dashboard(
             )
             print(
                 f"   Targets: T1 >= {cfg.get('min_t1_r', '?')}R | "
-                f"T2 {cfg.get('t2', '?')}R | trim {cfg.get('trim', '?')} | "
-                f"relvol {cfg.get('rel_vol', '?')}x"
+                f"T2 {cfg.get('t2', '?')}R | trim {cfg.get('trim', '?')}"
+            )
+            print(
+                f"   Filters: gap {fmt_pct(cfg.get('max_gap', '?'))} | "
+                f"relvol {cfg.get('rel_vol', '?')}x | "
+                f"rejection={cfg.get('rejection_candle', '?')} | "
+                f"index_trend={cfg.get('index_trend', '?')}"
             )
             print(
                 f"   Costs: spread {cfg.get('max_spread', '?')} | "
-                f"min OI {cfg.get('min_oi', '?')} | "
-                f"rejection={cfg.get('rejection_candle', '?')} | "
-                f"index_trend={cfg.get('index_trend', '?')}"
+                f"min OI {cfg.get('min_oi', '?')}"
             )
         if daemon.get("latest_heartbeat"):
             hb = daemon["latest_heartbeat"]

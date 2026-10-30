@@ -22,7 +22,7 @@ class PremarketRetestStrategy(bt.Strategy):
         ('enable_type_b', True),
         ('min_pm_range', 0.50),          # Range gate: PM range >= $0.50
         ('min_pm_range_mult', 0.0),      # Optional ATR multiplier
-        ('max_gap_pct', 0.01),           # Gap gate: skip if |gap| > 1.0%
+        ('max_gap_pct', 0.03),           # Gap gate: skip only extreme gaps (>3.0%)
         ('confluence_threshold', 0.20),  # Distance between PM level and VWAP to qualify as A+ setup
         ('buffer_mult', 0.1),            # Confirmation buffer: max(0.02, buffer_mult * 5m ATR)
         ('tolerance_mult', 0.15),        # Retest touch tolerance: max(0.03, tolerance_mult * 5m ATR)
@@ -45,7 +45,7 @@ class PremarketRetestStrategy(bt.Strategy):
         ('rejection_buffer_atr', 0.10),
         ('require_rejection_candle', True),
         ('max_retest_range_atr', 1.5),
-        ('min_relative_volume', 1.5),
+        ('min_relative_volume', 1.0),
         ('max_entry_distance_atr', 0.50),
         ('max_hold_minutes', 0),         # 0 = disabled (the spec has no 30-min exit)
         ('require_confluence_for_type_a', False), # If True, only take Type A if VWAP aligns (A+ Confluence)

@@ -294,8 +294,9 @@ def run_trader(
     trim_fraction: float = 1.0 / 3.0,
     t2_min_r: float = 2.0,
     t2_max_r: float = 3.0,
-    min_relative_volume: float = 1.5,
+    min_relative_volume: float = 1.0,
     max_entry_distance_atr: float = 0.5,
+    max_gap_pct: float = 0.03,
     require_rejection_candle: bool = True,
     require_index_trend: bool = True,
     max_option_spread: float = 0.15,
@@ -346,7 +347,7 @@ def run_trader(
     print(f"Entry Window:  {entry_start.strftime('%H:%M')}-11:00 ET")
     print(f"Risk Budget:   ${risk_budget:,.0f}/trade | Max Contracts: {max_contracts}")
     print(f"Targets:       T1 >= {min_t1_r:.1f}R | T2 {t2_min_r:.1f}-{t2_max_r:.1f}R | Trim {trim_fraction*100:.0f}%")
-    print(f"Filters:       RelVol {min_relative_volume:.1f}x | Rejection candle {require_rejection_candle} | Index trend {require_index_trend}")
+    print(f"Filters:       Gap max {max_gap_pct*100:.1f}% | RelVol {min_relative_volume:.1f}x | Rejection candle {require_rejection_candle} | Index trend {require_index_trend}")
     print(f"Option Costs:  max spread ${max_option_spread:.2f} / {max_option_spread_pct*100:.2f}% | min OI {min_option_open_interest}")
     print(f"Log Output:    {log_file}")
     print(f"Trade Journal: logs/trade_log.txt (JSON: logs/trades.json)")
@@ -361,6 +362,7 @@ def run_trader(
         f"entry_start={entry_start.strftime('%H:%M')} min_t1_r={min_t1_r} "
         f"trim={trim_fraction:.4f} t2={t2_min_r}-{t2_max_r} "
         f"rel_vol={min_relative_volume} max_chase_atr={max_entry_distance_atr} "
+        f"max_gap={max_gap_pct} "
         f"rejection_candle={require_rejection_candle} "
         f"index_trend={require_index_trend} "
         f"max_spread={max_option_spread}/{max_option_spread_pct} "
@@ -409,6 +411,7 @@ def run_trader(
         require_rejection_candle=require_rejection_candle,
         min_relative_volume=min_relative_volume,
         max_entry_distance_atr=max_entry_distance_atr,
+        max_gap_pct=max_gap_pct,
         require_index_trend=require_index_trend,
         max_option_spread=max_option_spread,
         max_option_spread_pct=max_option_spread_pct,
@@ -526,8 +529,9 @@ if __name__ == "__main__":
     parser.add_argument("--trim-fraction", type=float, default=1.0 / 3.0, help="Fraction trimmed at T1 (default: 1/3)")
     parser.add_argument("--t2-min-r", type=float, default=2.0, help="Minimum T2 distance in R (default: 2.0)")
     parser.add_argument("--t2-max-r", type=float, default=3.0, help="Maximum T2 distance in R (default: 3.0)")
-    parser.add_argument("--min-rel-volume", type=float, default=1.5, help="Confirmation relative-volume minimum (default: 1.5)")
+    parser.add_argument("--min-rel-volume", type=float, default=1.0, help="Confirmation relative-volume minimum (default: 1.0 = average)")
     parser.add_argument("--max-entry-distance-atr", type=float, default=0.5, help="Do not chase beyond this many ATR from the level (default: 0.5)")
+    parser.add_argument("--max-gap-pct", type=float, default=0.03, help="Skip the day only when the open gaps more than this fraction from prior close (default: 0.03 = 3%%)")
     parser.add_argument("--no-rejection-candle", dest="require_rejection_candle", action="store_false", default=True, help="Disable the close-in-third candle quality filter")
     parser.add_argument("--no-index-trend", dest="require_index_trend", action="store_false", default=True, help="Disable the QQQ/SPY trend filter")
     parser.add_argument("--max-option-spread", type=float, default=0.15, help="Max absolute option bid/ask spread in dollars (default: 0.15)")
@@ -561,6 +565,7 @@ if __name__ == "__main__":
         t2_max_r=args.t2_max_r,
         min_relative_volume=args.min_rel_volume,
         max_entry_distance_atr=args.max_entry_distance_atr,
+        max_gap_pct=args.max_gap_pct,
         require_rejection_candle=args.require_rejection_candle,
         require_index_trend=args.require_index_trend,
         max_option_spread=args.max_option_spread,

@@ -57,8 +57,9 @@ MIN_ATR = 0.35
 REJECTION_BUFFER_ATR = 0.10      # retest close must clear the level by this much
 REJECTION_CLOSE_FRACTION = 0.66  # close in the top/bottom third of the retest candle
 MAX_RETEST_RANGE_ATR = 1.5       # reject a retest candle wider than this
-MIN_RELATIVE_VOLUME = 1.5        # confirmation 5m volume vs 20-bar average
+MIN_RELATIVE_VOLUME = 1.0        # confirmation 5m volume vs 20-bar average
 MAX_ENTRY_DISTANCE_ATR = 0.50    # do not chase a close this far beyond the level
+MAX_GAP_PCT = 0.03               # skip only extreme news gaps (3.0%)
 HARD_STOP_ATR = 0.50             # real risk unit: 0.5 x ATR from entry
 HARD_STOP_WICK_BUFFER = 0.25     # keep the 1R stop beyond the thesis stop
 MIN_RISK_POINTS = 0.20           # never size against a sub-noise risk unit
@@ -201,6 +202,7 @@ class LiveTradingEngine:
         require_rejection_candle: bool = False,
         min_relative_volume: float = 0.0,
         max_entry_distance_atr: float = 0.0,
+        max_gap_pct: float = MAX_GAP_PCT,
         require_index_trend: bool = False,
         max_option_spread: float = 0.15,
         max_option_spread_pct: float = 0.0075,
@@ -228,6 +230,7 @@ class LiveTradingEngine:
         self.require_rejection_candle = bool(require_rejection_candle)
         self.min_relative_volume = float(min_relative_volume)
         self.max_entry_distance_atr = float(max_entry_distance_atr)
+        self.max_gap_pct = max(0.0, float(max_gap_pct))
         self.require_index_trend = bool(require_index_trend)
         self.max_option_spread = float(max_option_spread)
         self.max_option_spread_pct = float(max_option_spread_pct)
@@ -875,13 +878,13 @@ class LiveTradingEngine:
             )
             return
 
-        if asset.prior_close > 0:
+        if asset.prior_close > 0 and self.max_gap_pct > 0:
             gap_pct = abs(asset.day_open - asset.prior_close) / asset.prior_close
-            if gap_pct > 0.01:
+            if gap_pct > self.max_gap_pct:
                 asset.daily_gated = True
                 self.log_callback(
                     f"[{asset.symbol}] GATE: Gap too large "
-                    f"({gap_pct * 100:.2f}% > 1.0%). Day skipped."
+                    f"({gap_pct * 100:.2f}% > {self.max_gap_pct * 100:.1f}%). Day skipped."
                 )
                 return
 
