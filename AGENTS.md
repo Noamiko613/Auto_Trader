@@ -114,7 +114,7 @@ Use `pytest tests -q` unless the data is present.
 
 - Branch: `feature/profitability-fixes`
 - Latest execution/status commit:
-  `8fbde30 fix(engine): refresh ATR daily and use post-open relative volume baseline`
+  `6f61d84 fix(engine): calibrate setup expiry after ATR and volume baseline repairs`
 - The Nov 2-3 zero-trade run exposed a stale-ATR bug: the daemon had seeded
   `atr_history` from Oct 29 at startup and never refreshed it at a daily reset.
   That collapsed `1.2 × ATR` extension/room/retest thresholds, so 29 armed
