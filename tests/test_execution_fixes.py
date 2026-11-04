@@ -613,6 +613,22 @@ def test_relative_volume_filter_blocks_low_volume_confirmation(tmp_path):
     assert high_asset.state in (StrategyState.ARMED_A, StrategyState.ARMED_B)
 
 
+def test_relative_volume_baseline_excludes_opening_spike(tmp_path):
+    """A normal post-open bar must not look quiet just because 09:30 was huge."""
+    engine, _ = make_engine(tmp_path)
+    bars = []
+    start = datetime.datetime(2026, 10, 22, 9, 30)
+    for i in range(50):  # 09:30-10:19, ten completed 5m buckets
+        ts = start + datetime.timedelta(minutes=i)
+        per_minute = 10000.0 if i < 30 else 2000.0
+        bars.append(bar(ts.isoformat(), 100.0, 100.1, 99.9, 100.0, v=per_minute))
+    seed_bars(engine, bars)
+
+    rel_vol = engine._relative_volume("QQQ", pd.Timestamp("2026-10-22 10:19"))
+    assert rel_vol is not None
+    assert rel_vol == pytest.approx(1.0, abs=0.05)
+
+
 def test_hard_stop_caps_loss_before_t1(tmp_path):
     engine, messages = make_engine(tmp_path)
     asset = position(engine, long=True)
@@ -693,6 +709,35 @@ def test_atr_seed_replaces_opening_range(tmp_path):
     fresh, _ = make_engine(tmp_path)
     raw_atr = fresh._compute_indicators(session, symbol="QQQ")[2]
     assert raw_atr > 2.5
+
+
+def test_atr_seed_refreshes_from_prior_session_at_daily_reset(tmp_path):
+    engine, _ = make_engine(tmp_path)
+    asset = engine.assets["QQQ"]
+    asset.current_date = datetime.date(2026, 10, 30)
+
+    # A stale seed captured when the daemon started days ago.
+    engine.atr_history["QQQ"] = [0.01] * 14
+
+    # Three completed 5-minute bars from the prior session, each $1.00 wide.
+    start = pd.Timestamp("2026-10-30 09:30:00")
+    for i in range(15):
+        ts = start + pd.Timedelta(minutes=i)
+        engine._append_bar(
+            "QQQ",
+            {
+                "timestamp": ts,
+                "open": 100.0,
+                "high": 101.0,
+                "low": 100.0,
+                "close": 100.5,
+                "volume": 1000.0,
+            },
+        )
+
+    engine._start_new_day(asset, pd.Timestamp("2026-11-02 04:00:00"))
+
+    assert engine.atr_history["QQQ"] == pytest.approx([1.0, 1.0, 1.0])
 
 
 def test_entry_window_start_blocks_early_entries(tmp_path):

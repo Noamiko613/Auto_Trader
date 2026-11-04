@@ -540,13 +540,22 @@ class LiveTradingEngine:
         dt: pd.Timestamp,
         include_bar: Optional[Dict[str, Any]] = None,
     ) -> Optional[float]:
-        """Current completed 5m volume divided by the prior 20-bar average."""
+        """Current completed 5m volume divided by the prior baseline.
+
+        The 20-bar baseline must not be dominated by the opening 30-minute
+        volume spike. Once at least three post-open bars exist, use only those
+        for the baseline; otherwise an ordinary 10:30 confirmation can read
+        0.2-0.5x simply because 09:30 traded several times normal volume.
+        """
         session = self._session_bars(symbol, dt, include_bar=include_bar)
         bars5 = self._resample_5m(session)
         if len(bars5) < 6:
             return None
         current = float(bars5["volume"].iloc[-1])
-        baseline = float(bars5["volume"].iloc[-21:-1].mean())
+        prior = bars5.iloc[-21:-1]
+        post_open = prior[prior.index.time >= datetime.time(10, 0)]
+        baseline_bars = post_open if len(post_open) >= 3 else prior
+        baseline = float(baseline_bars["volume"].mean())
         if baseline <= 0:
             return None
         return current / baseline
@@ -601,9 +610,63 @@ class LiveTradingEngine:
             return 0
         return min(qty, self.max_contracts)
 
+    def _reseed_atr_from_prior_session(
+        self, symbol: str, session_date: datetime.date
+    ) -> None:
+        """Refresh the ATR seed from the immediately prior session.
+
+        The daemon can run for days. A seed captured at startup must not stay
+        frozen while the market's volatility changes; otherwise 1.2 x ATR and
+        the room/retest thresholds shrink to unrealistic values and every
+        setup expires immediately. ``bars_1m`` retains several sessions, so
+        the prior session's completed 5-minute true ranges are available here.
+        """
+        df = self.bars_1m.get(symbol)
+        if df is None or df.empty:
+            return
+
+        idx = pd.DatetimeIndex(df.index)
+        prior_mask = idx.date < session_date
+        if not prior_mask.any():
+            return
+
+        prior_dates = pd.Index(idx[prior_mask].date)
+        last_prior = prior_dates.max()
+        prior = df.loc[idx.date == last_prior]
+
+        minutes = prior.index.hour * 60 + prior.index.minute
+        prior = prior.loc[(minutes >= 9 * 60 + 30) & (minutes < 16 * 60)]
+        if len(prior) < 2:
+            return
+
+        bars5 = self._resample_5m(prior)
+        if len(bars5) < 2:
+            return
+
+        prev_close = bars5["close"].shift(1)
+        tr = pd.concat(
+            [
+                bars5["high"] - bars5["low"],
+                (bars5["high"] - prev_close).abs(),
+                (bars5["low"] - prev_close).abs(),
+            ],
+            axis=1,
+        ).max(axis=1)
+        seed = [float(v) for v in tr.dropna().tail(14).tolist()]
+        if not seed:
+            return
+
+        self.atr_history[symbol] = seed
+        self.log_callback(
+            f"[{symbol}] ATR reseeded from {last_prior} "
+            f"({len(seed)} 5m TRs)"
+        )
+
     def _start_new_day(self, asset: AssetState, dt: pd.Timestamp):
         session_date = dt.date()
         previous = asset.current_date
+        if previous != session_date:
+            self._reseed_atr_from_prior_session(asset.symbol, session_date)
         asset.current_date = session_date
         asset.daily_gated = False
         asset.opening_gates_evaluated = False
