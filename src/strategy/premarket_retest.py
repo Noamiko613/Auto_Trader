@@ -27,7 +27,7 @@ class PremarketRetestStrategy(bt.Strategy):
         ('buffer_mult', 0.1),            # Confirmation buffer: max(0.02, buffer_mult * 5m ATR)
         ('tolerance_mult', 0.15),        # Retest touch tolerance: max(0.03, tolerance_mult * 5m ATR)
         ('max_penetration', 0.12),       # Max allowed wick penetration through level ($0.12)
-        ('max_extension_atr', 1.2),      # Setup voids if price extends > 1.2 * ATR without retest
+        ('max_extension_atr', 1.5),      # Setup voids if price extends > 1.5 * ATR without retest
         ('expiry_bars', 15),             # Setup voids if 15 bars pass without retest
         ('min_room_to_target_atr', 0.5), # Min distance to HOD required before entry (0.5 * ATR)
         ('initial_stop_buffer', 0.05),   # Initial stop is level -/+ this buffer
@@ -252,7 +252,18 @@ class PremarketRetestStrategy(bt.Strategy):
             except Exception:
                 vols = []
             if len(vols) >= 6:
-                baseline = sum(vols[:-1]) / max(1, len(vols) - 1)
+                baseline_vols = vols[:-1]
+                try:
+                    times = list(self.data5m.datetime.get(size=len(vols)))
+                    post_open = [
+                        v
+                        for t, v in zip(times[:-1], baseline_vols)
+                        if t.time() >= datetime.time(10, 0)
+                    ]
+                except Exception:
+                    post_open = []
+                baseline_series = post_open if len(post_open) >= 3 else baseline_vols
+                baseline = sum(baseline_series) / max(1, len(baseline_series))
                 if baseline > 0 and (vols[-1] / baseline) < self.p.min_relative_volume:
                     return
 

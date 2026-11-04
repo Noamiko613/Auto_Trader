@@ -125,8 +125,13 @@ Use `pytest tests -q` unless the data is present.
   10:00 ET exist, the opening 30-minute volume spike is excluded from the
   20-bar average. A normal 10:30 confirmation was previously reading 0.2-0.5x
   against the open and being skipped by the `1.0x` gate.
-- Test suite is 35 passing tests after the ATR and relative-volume regression
-  tests; `py_compile` is clean.
+- `MAX_EXTENSION_ATR` is now 1.5 (from 1.2). This is an expiry/opportunity
+  calibration, not a change to the entry trigger: the 5-minute close, wick
+  retest, 0.5-ATR no-chase entry distance, 60-minute expiry, thesis/hard stop,
+  T1/T2, and sizing rules are unchanged. On the Nov 2-3 replay, 1.5 produced a
+  valid NVDA retest entry where 1.2 produced none.
+- Test suite is 36 passing tests after the ATR, relative-volume, and extension
+  regression tests; `py_compile` is clean.
 - Every daemon start writes a `STARTUP code=<git> ...` line to
   `logs/live_trader.log` with the checked-out commit and the active risk,
   target, filter, and option-cost settings. After any deploy, confirm that line

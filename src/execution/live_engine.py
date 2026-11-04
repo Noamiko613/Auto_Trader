@@ -41,7 +41,7 @@ ET_TZ = "America/New_York"
 # ─── Strategy constants (kept in one place so tests and live share them) ───
 STOP_BUFFER = 0.05              # initial stop: level -/+ $0.05
 PENETRATION_CAP = 0.12          # maximum wick penetration through a retest level
-MAX_EXTENSION_ATR = 1.2         # setup expires if price runs this far without retesting
+MAX_EXTENSION_ATR = 1.5         # setup expires if price runs this far without retesting
 MAX_RETEST_MINUTES = 60         # setup expires 60 minutes after confirmation
 MIN_ROOM_TO_TARGET_ATR = 0.5    # require this much room to the session extreme
 BLOWTHROUGH_ATR = 0.5           # intrabar stop backup distance

@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 from src.execution.live_engine import (
     LiveTradingEngine,
+    MAX_EXTENSION_ATR,
     _normalize_bar,
     STOP_BUFFER,
 )
@@ -556,6 +557,30 @@ def test_rejection_candle_quality_filter(tmp_path):
         atr=1.0,
     )
     assert asset.state == StrategyState.IN_POSITION
+
+
+def test_moderate_extension_still_allows_retest(tmp_path):
+    """A breakout that ran ~1.4 ATR may still retest and enter.
+
+    The 60-minute expiry and the 0.5-ATR no-chase entry check remain in force;
+    this only stops a healthy retest from being discarded solely because the
+    initial 5-minute breakout candle had already moved 1.2-1.5 ATR.
+    """
+    assert MAX_EXTENSION_ATR >= 1.5
+    engine, messages = make_engine(tmp_path)
+    asset = arm_long(engine, level=100.0)
+    asset.max_extension = 101.3
+    asset.pmh, asset.pml = 101.4, 99.0
+
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 100.2, 101.4, 99.99, 100.5),
+        vwap=100.0,
+        atr=1.0,
+    )
+
+    assert asset.state == StrategyState.IN_POSITION
+    assert not any("Setup expired: price extended" in m for m in messages)
 
 
 def _volume_bars(last_bucket_volume: float):
