@@ -70,9 +70,10 @@ Do not regress these without an explicit user decision:
   marketable limit orders at the ask, sells at the bid, with one more
   aggressive retry; market orders only when no quote exists. Reject contracts
   outside the spread/OI caps instead of paying an unbounded spread.
-- **ATR**: seed from the prior session's completed 5-minute bars so the opening
-  candle cannot act as a fake ATR(14). Cap ATR at 3% of price. VWAP/EMA stay
-  strictly current-session.
+- **ATR**: seed from the prior session's completed 5-minute bars at startup
+  **and at each daily reset** so the opening candle cannot act as a fake
+  ATR(14), and a long-running daemon does not keep a days-old seed. Cap ATR at
+  3% of price. VWAP/EMA stay strictly current-session.
 - **Restarts**: reconcile broker positions and rehydrate daily counters before
   accepting new signals. Seed history in `warmup=True` so restarts do not create
   retroactive trades. Stale bars may manage an open position but may not open a
@@ -113,7 +114,19 @@ Use `pytest tests -q` unless the data is present.
 
 - Branch: `feature/profitability-fixes`
 - Latest execution/status commit:
-  `1572dc8 feat(filters): loosen gap and relative-volume gates without touching trade rules`
+  `8fbde30 fix(engine): refresh ATR daily and use post-open relative volume baseline`
+- The Nov 2-3 zero-trade run exposed a stale-ATR bug: the daemon had seeded
+  `atr_history` from Oct 29 at startup and never refreshed it at a daily reset.
+  That collapsed `1.2 × ATR` extension/room/retest thresholds, so 29 armed
+  setups expired almost immediately (26 on extension) and none reached entry.
+  `_start_new_day()` now reseeds ATR from the immediately prior session's RTH
+  5-minute true ranges in `bars_1m`.
+- Relative volume now uses a post-open baseline: once three 5-minute bars after
+  10:00 ET exist, the opening 30-minute volume spike is excluded from the
+  20-bar average. A normal 10:30 confirmation was previously reading 0.2-0.5x
+  against the open and being skipped by the `1.0x` gate.
+- Test suite is 35 passing tests after the ATR and relative-volume regression
+  tests; `py_compile` is clean.
 - Every daemon start writes a `STARTUP code=<git> ...` line to
   `logs/live_trader.log` with the checked-out commit and the active risk,
   target, filter, and option-cost settings. After any deploy, confirm that line
