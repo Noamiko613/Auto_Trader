@@ -583,6 +583,30 @@ def test_moderate_extension_still_allows_retest(tmp_path):
     assert not any("Setup expired: price extended" in m for m in messages)
 
 
+def test_already_extended_confirmation_can_wait_for_retest(tmp_path):
+    """A breakout already extended at confirmation can still wait for a retest.
+
+    The extension clock must start at the confirmation close. Otherwise a 5m
+    candle that closes several ATR beyond the level arms and expires on the very
+    next bar, which is what produced 80 extension expiries and zero entries.
+    """
+    engine, messages = make_engine(tmp_path)
+    asset = arm_long(engine, level=100.0)
+    asset.confirmation_price = 103.0
+    asset.max_extension = 103.2
+    asset.pmh, asset.pml = 103.3, 99.0
+
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 100.2, 103.3, 99.99, 100.5),
+        vwap=100.0,
+        atr=1.0,
+    )
+
+    assert asset.state == StrategyState.IN_POSITION
+    assert not any("Setup expired: price extended" in m for m in messages)
+
+
 def _volume_bars(last_bucket_volume: float):
     bars = []
     start = datetime.datetime(2026, 10, 22, 9, 30)
@@ -781,6 +805,21 @@ def test_entry_window_start_blocks_early_entries(tmp_path):
         StrategyState.ARMED_B,
         StrategyState.IN_POSITION,
     )
+
+
+def test_armed_setup_clears_after_entry_window_closes(tmp_path):
+    """An ARMED state must not linger in the monitor after 11:00 ET."""
+    engine, messages = make_engine(tmp_path)
+    for b in long_setup_bars()[:6]:
+        engine.on_new_bar("QQQ", b)
+    assert engine.assets["QQQ"].state == StrategyState.ARMED_A
+
+    engine.on_new_bar(
+        "QQQ", bar("2026-10-22T11:00:00", 100.5, 100.6, 100.4, 100.5)
+    )
+
+    assert engine.assets["QQQ"].state == StrategyState.IDLE
+    assert any("entry-window close" in m for m in messages)
 
 
 def test_index_trend_filter_blocks_countertrend_long(tmp_path):

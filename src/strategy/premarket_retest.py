@@ -377,8 +377,13 @@ class PremarketRetestStrategy(bt.Strategy):
         if self.direction == TradeDirection.LONG:
             self.max_extension = max(self.max_extension, high)
 
-            # Expiry: Overextension
-            if (self.max_extension - target_level) >= self.p.max_extension_atr * atr:
+            # Expiry: overextension measured from the confirmation close.
+            extension_anchor = (
+                self.confirmation_price if self.confirmation_price > 0 else target_level
+            )
+            if (
+                self.max_extension - extension_anchor
+            ) >= self.p.max_extension_atr * atr:
                 self.state = StrategyState.IDLE
                 return
 
@@ -406,7 +411,12 @@ class PremarketRetestStrategy(bt.Strategy):
         elif self.direction == TradeDirection.SHORT:
             self.min_extension = min(self.min_extension, low)
 
-            if (target_level - self.min_extension) >= self.p.max_extension_atr * atr:
+            extension_anchor = (
+                self.confirmation_price if self.confirmation_price > 0 else target_level
+            )
+            if (
+                extension_anchor - self.min_extension
+            ) >= self.p.max_extension_atr * atr:
                 self.state = StrategyState.IDLE
                 return
 

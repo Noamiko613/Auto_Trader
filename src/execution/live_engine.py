@@ -891,14 +891,32 @@ class LiveTradingEngine:
         if warmup:
             return
 
+        # The bar is timestamped at its open, so use the bar's *end* time:
+        # the 09:44 bar closes at 09:45 and the 10:59 bar closes at 11:00.
+        bar_end_time = (dt + pd.Timedelta(minutes=1)).time()
+
+        # Do not leave a stale ARMED state in the status monitor after the
+        # entry window closes. It can no longer produce an entry, and showing
+        # ARMED_B at 11:24 makes it look like the daemon is stuck.
+        if (
+            bar_end_time > datetime.time(11, 0)
+            and asset.state in (StrategyState.ARMED_A, StrategyState.ARMED_B)
+        ):
+            self.log_callback(
+                f"[{asset.symbol}] Setup expired at 11:00 entry-window close "
+                f"(no retest)"
+            )
+            asset.state = StrategyState.IDLE
+            asset.setup_type = None
+            asset.direction = None
+            asset.room_gate_warned = False
+            return
+
         if not allow_entries:
             return
 
         # Hard flatten already happens in management; no new entries after
         # 15:30. The entry window defaults to 09:45-11:00 ET (configurable).
-        # The bar is timestamped at its open, so use the bar's *end* time:
-        # the 09:44 bar closes at 09:45 and the 10:59 bar closes at 11:00.
-        bar_end_time = (dt + pd.Timedelta(minutes=1)).time()
         if bar_end_time >= datetime.time(15, 30):
             return
         if not (self.entry_start_time <= bar_end_time <= datetime.time(11, 0)):
@@ -1208,11 +1226,20 @@ class LiveTradingEngine:
         if asset.direction == TradeDirection.LONG:
             asset.max_extension = max(asset.max_extension, high)
 
-            # No chasing: the setup voids if the move runs too far first.
-            if (asset.max_extension - level) >= MAX_EXTENSION_ATR * atr:
+            # The extension budget starts at the confirmation close, not at the
+            # level. A 5-minute breakout candle can already close several ATR
+            # beyond a premarket level; using the level as the anchor made the
+            # setup expire on the very next bar before a retest was possible.
+            # Entry is still only at the level, so this does not allow chasing.
+            extension_anchor = (
+                asset.confirmation_price if asset.confirmation_price > 0 else level
+            )
+            if (asset.max_extension - extension_anchor) >= MAX_EXTENSION_ATR * atr:
                 self.log_callback(
                     f"[{asset.symbol}] Setup expired: price extended "
-                    f"${asset.max_extension - level:.2f} beyond ${level:.2f} without a retest"
+                    f"${asset.max_extension - extension_anchor:.2f} beyond "
+                    f"confirmation ${extension_anchor:.2f} without a retest "
+                    f"(level ${level:.2f})"
                 )
                 asset.state = StrategyState.IDLE
                 asset.setup_type = None
@@ -1265,10 +1292,15 @@ class LiveTradingEngine:
         elif asset.direction == TradeDirection.SHORT:
             asset.min_extension = min(asset.min_extension, low)
 
-            if (level - asset.min_extension) >= MAX_EXTENSION_ATR * atr:
+            extension_anchor = (
+                asset.confirmation_price if asset.confirmation_price > 0 else level
+            )
+            if (extension_anchor - asset.min_extension) >= MAX_EXTENSION_ATR * atr:
                 self.log_callback(
                     f"[{asset.symbol}] Setup expired: price extended "
-                    f"${level - asset.min_extension:.2f} beyond ${level:.2f} without a retest"
+                    f"${extension_anchor - asset.min_extension:.2f} beyond "
+                    f"confirmation ${extension_anchor:.2f} without a retest "
+                    f"(level ${level:.2f})"
                 )
                 asset.state = StrategyState.IDLE
                 asset.setup_type = None
