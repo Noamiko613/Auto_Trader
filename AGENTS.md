@@ -103,7 +103,7 @@ Do not regress these without an explicit user decision:
 .venv\Scripts\python.exe -m py_compile run_live_trader.py src/execution/live_engine.py src/execution/alpaca_executor.py src/execution/trade_logger.py src/strategy/premarket_retest.py
 ```
 
-Expected: all tests pass (32 as of `1572dc8`).
+Expected: all tests pass (38 as of `da199c1`).
 
 Known pre-existing issue: running bare `pytest -q` from the repo root also
 collects `test_optimized_portfolio.py`, which needs
@@ -114,10 +114,10 @@ Use `pytest tests -q` unless the data is present.
 
 - Branch: `feature/profitability-fixes`
 - Latest execution/status commit:
-  `6f61d84 fix(engine): calibrate setup expiry after ATR and volume baseline repairs`
+  `da199c1 fix(engine): anchor setup expiry to confirmation close`
 - The Nov 2-3 zero-trade run exposed a stale-ATR bug: the daemon had seeded
   `atr_history` from Oct 29 at startup and never refreshed it at a daily reset.
-  That collapsed `1.2 × ATR` extension/room/retest thresholds, so 29 armed
+  That collapsed the `1.2 × ATR` extension/room/retest thresholds, so 29 armed
   setups expired almost immediately (26 on extension) and none reached entry.
   `_start_new_day()` now reseeds ATR from the immediately prior session's RTH
   5-minute true ranges in `bars_1m`.
@@ -125,13 +125,25 @@ Use `pytest tests -q` unless the data is present.
   10:00 ET exist, the opening 30-minute volume spike is excluded from the
   20-bar average. A normal 10:30 confirmation was previously reading 0.2-0.5x
   against the open and being skipped by the `1.0x` gate.
-- `MAX_EXTENSION_ATR` is now 1.5 (from 1.2). This is an expiry/opportunity
+- `MAX_EXTENSION_ATR` is 1.5 (from 1.2). This is an expiry/opportunity
   calibration, not a change to the entry trigger: the 5-minute close, wick
   retest, 0.5-ATR no-chase entry distance, 60-minute expiry, thesis/hard stop,
   T1/T2, and sizing rules are unchanged. On the Nov 2-3 replay, 1.5 produced a
   valid NVDA retest entry where 1.2 produced none.
-- Test suite is 36 passing tests after the ATR, relative-volume, and extension
-  regression tests; `py_compile` is clean.
+- The Nov 4-5 zero-trade run exposed a second expiry bug: the extension clock
+  was anchored to the premarket level. Most confirmations closed several ATR
+  beyond the level, so 80 of 81 armed setups expired on the next bar before a
+  retest was possible (QQQ Nov 4: level `$690.77`, 5m close `$697.43`; AAPL:
+  `$342.63` vs `$350.41`). The clock now starts at the confirmation close;
+  entry still requires a wick touch of the level and the 0.5-ATR no-chase check.
+  On the Nov 4-5 replay this produced one AMZN retest entry; Nov 5 was a trend
+  day with no valid retest. Lowering relative volume to `0.8` added no entries,
+  so the `1.0x` gate stays.
+- Stale `ARMED_A`/`ARMED_B` states are cleared with a log line once the 11:00 ET
+  entrance window closes, so the monitor cannot show an armed setup that can no
+  longer trade.
+- Test suite is 38 passing tests after the ATR, relative-volume, extension, and
+  entry-window regression tests; `py_compile` is clean.
 - Every daemon start writes a `STARTUP code=<git> ...` line to
   `logs/live_trader.log` with the checked-out commit and the active risk,
   target, filter, and option-cost settings. After any deploy, confirm that line
