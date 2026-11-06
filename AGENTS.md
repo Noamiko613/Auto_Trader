@@ -103,7 +103,7 @@ Do not regress these without an explicit user decision:
 .venv\Scripts\python.exe -m py_compile run_live_trader.py src/execution/live_engine.py src/execution/alpaca_executor.py src/execution/trade_logger.py src/strategy/premarket_retest.py
 ```
 
-Expected: all tests pass (38 as of `da199c1`).
+Expected: all tests pass (40 as of `3ae78e6`).
 
 Known pre-existing issue: running bare `pytest -q` from the repo root also
 collects `test_optimized_portfolio.py`, which needs
@@ -114,7 +114,7 @@ Use `pytest tests -q` unless the data is present.
 
 - Branch: `feature/profitability-fixes`
 - Latest execution/status commit:
-  `da199c1 fix(engine): anchor setup expiry to confirmation close`
+  `3ae78e6 fix(engine): void failed retests and clarify trend skips`
 - The Nov 2-3 zero-trade run exposed a stale-ATR bug: the daemon had seeded
   `atr_history` from Oct 29 at startup and never refreshed it at a daily reset.
   That collapsed the `1.2 × ATR` extension/room/retest thresholds, so 29 armed
@@ -142,8 +142,22 @@ Use `pytest tests -q` unless the data is present.
 - Stale `ARMED_A`/`ARMED_B` states are cleared with a log line once the 11:00 ET
   entrance window closes, so the monitor cannot show an armed setup that can no
   longer trade.
-- Test suite is 38 passing tests after the ATR, relative-volume, extension, and
-  entry-window regression tests; `py_compile` is clean.
+- Nov 6 was not a setup-detection failure: the engine armed 10 setups, but none
+  produced a valid retest. QQQ and AAPL wicked too far through their levels
+  (penetration `$2.87` and `$0.95`, well over the cap), while TSLA, AMZN, and
+  ORCL pulled back only to within `0.18-0.34 ATR` of the level and never
+  touched. SPY/AMD had weak retests. Disabling the index trend, removing the
+  room gate, and lowering relative volume to `0.8` all still produced zero
+  entries on replay; a `0.15 ATR` touch band added one SPY entry that hit the
+  hard stop. The strict retest rules stayed.
+- A retest that penetrates the level deeper than the cap now voids the setup
+  immediately with `RETEST FAILED: penetration ...`, matching R3. Previously it
+  stayed armed silently until the 60-minute timeout. The index-trend check now
+  runs only after a valid retest exists, so `ENTRY SKIPPED: trend` no longer
+  appears on bars that never touched the level.
+- Test suite is 40 passing tests after the ATR, relative-volume, extension,
+  entry-window, deep-penetration, and trend-log-order regression tests;
+  `py_compile` is clean.
 - Every daemon start writes a `STARTUP code=<git> ...` line to
   `logs/live_trader.log` with the checked-out commit and the active risk,
   target, filter, and option-cost settings. After any deploy, confirm that line
