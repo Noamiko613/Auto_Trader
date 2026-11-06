@@ -807,6 +807,42 @@ def test_entry_window_start_blocks_early_entries(tmp_path):
     )
 
 
+def test_deep_retest_penetration_voids_setup(tmp_path):
+    """A wick far through the level means the level failed, not a retest."""
+    engine, messages = make_engine(tmp_path)
+    asset = arm_long(engine, level=100.0)
+
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 100.2, 100.6, 99.50, 99.80),
+        vwap=100.0,
+        atr=1.0,
+    )
+
+    assert asset.state == StrategyState.IDLE
+    assert any("RETEST FAILED: penetration" in m for m in messages)
+
+
+def test_index_trend_logs_only_after_a_valid_retest(tmp_path):
+    """A bearish index must not be reported as skipping a non-touch bar."""
+    engine, messages = make_engine(tmp_path)
+    engine.require_index_trend = True
+    engine._index_trend = lambda _dt: -1
+    asset = arm_long(engine, level=100.0)
+    asset.max_extension = 101.5
+    asset.pmh, asset.pml = 101.5, 99.0
+
+    engine._check_retest_and_entry(
+        asset,
+        bar("2026-10-22T09:41:00", 100.2, 101.5, 100.05, 100.40),
+        vwap=100.0,
+        atr=1.0,
+    )
+
+    assert asset.state == StrategyState.ARMED_A
+    assert not any("ENTRY SKIPPED" in m for m in messages)
+
+
 def test_armed_setup_clears_after_entry_window_closes(tmp_path):
     """An ARMED state must not linger in the monitor after 11:00 ET."""
     engine, messages = make_engine(tmp_path)

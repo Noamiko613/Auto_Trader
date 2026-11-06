@@ -1259,27 +1259,46 @@ class LiveTradingEngine:
                     )
                 return
 
-            if (
-                self.require_index_trend
-                and asset.symbol not in ("QQQ", "SPY")
-                and self._index_trend(bar_ts) < 0
-            ):
-                if not asset.index_trend_warned:
-                    asset.index_trend_warned = True
-                    self.log_callback(
-                        f"[{asset.symbol}] ENTRY SKIPPED: QQQ/SPY trend turned bearish"
-                    )
-                return
-
             # FIX: a retest requires the wick to actually reach the level.
             # (level - low) alone also matched bars whose low stayed above it.
             penetration = level - low
             touched = low <= level + 1e-9
+
+            # R3: a wick that penetrates too far through the level means the
+            # level is failing, not holding. Void the setup instead of keeping
+            # it armed until the 60-minute timeout.
+            if touched and penetration > max_penetration:
+                self.log_callback(
+                    f"[{asset.symbol}] RETEST FAILED: penetration "
+                    f"${penetration:.2f} > cap ${max_penetration:.2f}; "
+                    f"level ${level:.2f} failed"
+                )
+                asset.state = StrategyState.IDLE
+                asset.setup_type = None
+                asset.direction = None
+                asset.room_gate_warned = False
+                return
+
             if (
                 touched
                 and 0.0 <= penetration <= max_penetration
                 and self._retest_quality_ok(asset, bar, level, atr, is_long=True)
             ):
+                # Only consult the index trend once a valid retest actually
+                # exists. Checking it first produced misleading "ENTRY SKIPPED:
+                # trend" lines on bars that never touched the level.
+                if (
+                    self.require_index_trend
+                    and asset.symbol not in ("QQQ", "SPY")
+                    and self._index_trend(bar_ts) < 0
+                ):
+                    if not asset.index_trend_warned:
+                        asset.index_trend_warned = True
+                        self.log_callback(
+                            f"[{asset.symbol}] ENTRY SKIPPED: QQQ/SPY trend turned bearish"
+                        )
+                    return
+
                 self._execute_entry(
                     asset,
                     fill_price=close,
@@ -1319,25 +1338,38 @@ class LiveTradingEngine:
                     )
                 return
 
-            if (
-                self.require_index_trend
-                and asset.symbol not in ("QQQ", "SPY")
-                and self._index_trend(bar_ts) > 0
-            ):
-                if not asset.index_trend_warned:
-                    asset.index_trend_warned = True
-                    self.log_callback(
-                        f"[{asset.symbol}] ENTRY SKIPPED: QQQ/SPY trend turned bullish"
-                    )
-                return
-
             penetration = high - level
             touched = high >= level - 1e-9
+
+            if touched and penetration > max_penetration:
+                self.log_callback(
+                    f"[{asset.symbol}] RETEST FAILED: penetration "
+                    f"${penetration:.2f} > cap ${max_penetration:.2f}; "
+                    f"level ${level:.2f} failed"
+                )
+                asset.state = StrategyState.IDLE
+                asset.setup_type = None
+                asset.direction = None
+                asset.room_gate_warned = False
+                return
+
             if (
                 touched
                 and 0.0 <= penetration <= max_penetration
                 and self._retest_quality_ok(asset, bar, level, atr, is_long=False)
             ):
+                if (
+                    self.require_index_trend
+                    and asset.symbol not in ("QQQ", "SPY")
+                    and self._index_trend(bar_ts) > 0
+                ):
+                    if not asset.index_trend_warned:
+                        asset.index_trend_warned = True
+                        self.log_callback(
+                            f"[{asset.symbol}] ENTRY SKIPPED: QQQ/SPY trend turned bullish"
+                        )
+                    return
+
                 self._execute_entry(
                     asset,
                     fill_price=close,
