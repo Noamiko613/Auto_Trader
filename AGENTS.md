@@ -114,7 +114,7 @@ Use `pytest tests -q` unless the data is present.
 
 - Branch: `feature/profitability-fixes`
 - Latest execution/status commit:
-  `3ae78e6 fix(engine): void failed retests and clarify trend skips`
+  `1660bd2 feat(engine): retest nearer trend support on extended confirmations`
 - The Nov 2-3 zero-trade run exposed a stale-ATR bug: the daemon had seeded
   `atr_history` from Oct 29 at startup and never refreshed it at a daily reset.
   That collapsed the `1.2 × ATR` extension/room/retest thresholds, so 29 armed
@@ -155,9 +155,31 @@ Use `pytest tests -q` unless the data is present.
   stayed armed silently until the 60-minute timeout. The index-trend check now
   runs only after a valid retest exists, so `ENTRY SKIPPED: trend` no longer
   appears on bars that never touched the level.
-- Test suite is 40 passing tests after the ATR, relative-volume, extension,
-  entry-window, deep-penetration, and trend-log-order regression tests;
-  `py_compile` is clean.
+- Nov 9 was another trend day: 19 setups armed, 16 room waits, 5 failed retests,
+  9 extension expiries, 1 time expiry, **0 entries**. Price never retested PMH,
+  VWAP, the opening range, or the 1m/5m EMA9. The user chose "retest a nearer
+  level", so near-retest mode was added: when the confirmation close is at
+  least `1.5 × ATR` beyond the premarket level, select the nearest support
+  between that level and the close from VWAP, 1m EMA9, 5m EMA9, and ORH (long)
+  / ORL (short). It keeps the same wick-touch, penetration cap, close-back,
+  quality, thesis stop `level ± 0.05`, hard stop, T1/T2, and sizing rules. The
+  live launcher defaults it ON; `--no-near-retest` disables it and
+  `--near-retest-trigger-atr` changes the trigger. The engine default stays OFF
+  for unit tests.
+- Near-retest backtest, Nov 2-9 on QQQ/SPY/AMD/TSLA/AAPL/AMZN: strict mode made
+  **1 entry** (Nov 2 QQQ hard-stop loss, `-0.99R`); near mode made the **same
+  1 entry**. It added armed setups on Nov 6 and Nov 9 but no fills. On Nov 9 the
+  post-09:45 low never reached even the 1m EMA9 (QQQ low `$670.00` vs near level
+  `$668.39`; SPY `$745.88` vs `$745.31`), so nearer-level retests alone still
+  produce zero trades on this kind of trend day.
+- Remaining trend-day blocker: when the entry is near the session high, T1
+  (the session HOD/LOD) is too close for `min_t1_r` and the room gate. A nearer
+  retest fixes the level, not the target. A continuation entry or a target
+  beyond HOD/LOD is the next strategy decision; do not loosen the retest or
+  stop rules to force a fill.
+- Test suite is 42 passing tests after the ATR, relative-volume, extension,
+  entry-window, deep-penetration, trend-log-order, and near-retest regression
+  tests; `py_compile` is clean.
 - Every daemon start writes a `STARTUP code=<git> ...` line to
   `logs/live_trader.log` with the checked-out commit and the active risk,
   target, filter, and option-cost settings. After any deploy, confirm that line
@@ -180,9 +202,9 @@ Use `pytest tests -q` unless the data is present.
 - The live launcher (`run_live_trader.py`) opts into the profitability package:
   `risk_budget=200`, `max_contracts=3`, `entry_start=09:45`, `min_t1_r=1.5`,
   trim `1/3`, T2 `2R-3R`, relative volume `1.0x`, extreme-gap cap `3.0%`,
-  rejection candle on, index trend on, option spread caps `$0.15` / `0.75%`,
-  min OI `100`. All are CLI flags; engine defaults keep the older behavior for
-  unit tests.
+  rejection candle on, index trend on, near-retest on (`1.5 × ATR` trigger),
+  option spread caps `$0.15` / `0.75%`, min OI `100`. All are CLI flags;
+  engine defaults keep the older behavior for unit tests.
 - Opportunity filters and execution rules are deliberately separate. The gap
   and relative-volume gates were loosened because they were blocking normal
   sessions; `--max-gap-pct` and `--min-rel-volume` expose them. The 5-minute
