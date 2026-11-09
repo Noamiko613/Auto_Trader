@@ -140,6 +140,7 @@ class AssetState:
     chase_warned: bool = False
     index_trend_warned: bool = False
     confirmation_rel_volume: float = 0.0
+    retest_level_source: str = "PM"
 
     # Position tracking
     contract_symbol: Optional[str] = None
@@ -204,6 +205,8 @@ class LiveTradingEngine:
         max_entry_distance_atr: float = 0.0,
         max_gap_pct: float = MAX_GAP_PCT,
         require_index_trend: bool = False,
+        enable_near_retest: bool = False,
+        near_retest_trigger_atr: float = 1.5,
         max_option_spread: float = 0.15,
         max_option_spread_pct: float = 0.0075,
         min_option_open_interest: int = 100,
@@ -232,6 +235,8 @@ class LiveTradingEngine:
         self.max_entry_distance_atr = float(max_entry_distance_atr)
         self.max_gap_pct = max(0.0, float(max_gap_pct))
         self.require_index_trend = bool(require_index_trend)
+        self.enable_near_retest = bool(enable_near_retest)
+        self.near_retest_trigger_atr = max(0.0, float(near_retest_trigger_atr))
         self.max_option_spread = float(max_option_spread)
         self.max_option_spread_pct = float(max_option_spread_pct)
         self.min_option_open_interest = int(min_option_open_interest)
@@ -675,6 +680,7 @@ class LiveTradingEngine:
         asset.state = StrategyState.IDLE
         asset.setup_type = None
         asset.direction = None
+        asset.retest_level_source = "PM"
         asset.armed_time = None
         asset.armed_bars = 0
         asset.last_5m_ts = None
@@ -973,6 +979,76 @@ class LiveTradingEngine:
 
     # ─── Setup confirmation (completed 5-minute close) ───
 
+    def _near_retest_level(
+        self,
+        asset: AssetState,
+        bar5: Dict[str, Any],
+        close5: float,
+        vwap: float,
+        ema9_1m: float,
+        atr: float,
+        bar_time: pd.Timestamp,
+        is_long: bool,
+    ) -> Optional[tuple]:
+        """Pick a nearer trend support when the confirmation is already extended.
+
+        The original setup waits for a retest of the premarket level. On a
+        gap-and-go day the 5-minute close can be several ATR beyond that level,
+        so the premarket retest may never arrive. In that case, use the nearest
+        structural support between the premarket level and the confirmation
+        close: session VWAP, the 1-minute or 5-minute 9 EMA, or the
+        opening-range high/low.
+        The entry still requires a wick retest of that level, the same
+        penetration cap, a close back on the breakout side, and the thesis stop
+        at ``level ± 0.05``.
+        """
+        if not self.enable_near_retest:
+            return None
+
+        original = asset.pmh if is_long else asset.pml
+        extension = (close5 - original) if is_long else (original - close5)
+        if extension < self.near_retest_trigger_atr * atr:
+            return None
+
+        session = self._session_bars(asset.symbol, bar_time)
+        bars5 = self._resample_5m(session)
+        if bars5.empty:
+            return None
+        bars5 = bars5.loc[bars5.index <= pd.Timestamp(bar5["timestamp"])]
+        if bars5.empty:
+            return None
+
+        ema9_5m = float(bars5["close"].ewm(span=9, adjust=False).mean().iloc[-1])
+        opening_level = float(
+            bars5.iloc[0]["high"] if is_long else bars5.iloc[0]["low"]
+        )
+
+        candidates = []
+        if is_long:
+            for source, level in (
+                ("VWAP", vwap),
+                ("EMA9_1M", ema9_1m),
+                ("EMA9_5M", ema9_5m),
+                ("ORH", opening_level),
+            ):
+                if original + 1e-9 < level < close5 - 1e-9:
+                    candidates.append((source, level))
+            if not candidates:
+                return None
+            return max(candidates, key=lambda item: item[1])
+
+        for source, level in (
+            ("VWAP", vwap),
+            ("EMA9_1M", ema9_1m),
+            ("EMA9_5M", ema9_5m),
+            ("ORL", opening_level),
+        ):
+            if close5 + 1e-9 < level < original - 1e-9:
+                candidates.append((source, level))
+        if not candidates:
+            return None
+        return min(candidates, key=lambda item: item[1])
+
     def _check_confirmation(
         self,
         asset: AssetState,
@@ -1034,29 +1110,50 @@ class LiveTradingEngine:
             asset.index_trend_warned = False
             asset.confirmation_rel_volume = rel_vol or 0.0
 
-            vwap_diff = abs(vwap - asset.pmh)
-            if vwap_diff <= 0.20:
-                asset.is_confluence_a_plus = True
-                asset.setup_type = SetupType.TYPE_A
-                asset.retest_level = asset.pmh
-                asset.state = StrategyState.ARMED_A
-            elif vwap > asset.pmh and asset.enable_type_b:
+            asset.retest_level_source = "PM"
+            near = self._near_retest_level(
+                asset, bar5, close5, vwap, ema9, atr, bar_time, is_long=True
+            )
+            if near is not None:
+                source, level = near
                 asset.is_confluence_a_plus = False
-                asset.setup_type = SetupType.TYPE_B
-                asset.retest_level = vwap  # frozen at confirmation
-                asset.state = StrategyState.ARMED_B
-            elif not asset.require_confluence_a:
-                asset.is_confluence_a_plus = False
-                asset.setup_type = SetupType.TYPE_A
-                asset.retest_level = asset.pmh
-                asset.state = StrategyState.ARMED_A
+                asset.retest_level = level
+                asset.retest_level_source = source
+                if source == "VWAP" and asset.enable_type_b:
+                    asset.setup_type = SetupType.TYPE_B
+                    asset.state = StrategyState.ARMED_B
+                else:
+                    asset.setup_type = SetupType.TYPE_A
+                    asset.state = StrategyState.ARMED_A
             else:
-                return
+                vwap_diff = abs(vwap - asset.pmh)
+                if vwap_diff <= 0.20:
+                    asset.is_confluence_a_plus = True
+                    asset.setup_type = SetupType.TYPE_A
+                    asset.retest_level = asset.pmh
+                    asset.state = StrategyState.ARMED_A
+                elif vwap > asset.pmh and asset.enable_type_b:
+                    asset.is_confluence_a_plus = False
+                    asset.setup_type = SetupType.TYPE_B
+                    asset.retest_level = vwap  # frozen at confirmation
+                    asset.state = StrategyState.ARMED_B
+                elif not asset.require_confluence_a:
+                    asset.is_confluence_a_plus = False
+                    asset.setup_type = SetupType.TYPE_A
+                    asset.retest_level = asset.pmh
+                    asset.state = StrategyState.ARMED_A
+                else:
+                    return
 
+            source_note = (
+                ""
+                if asset.retest_level_source == "PM"
+                else f" [near {asset.retest_level_source}]"
+            )
             self.log_callback(
                 f"[{asset.symbol}] ARMED {asset.direction.value} "
                 f"({asset.setup_type.value}) at level ${asset.retest_level:.2f} "
-                f"(5m close ${close5:.2f})"
+                f"(5m close ${close5:.2f}){source_note}"
             )
 
         # SHORT confirmation
@@ -1089,29 +1186,50 @@ class LiveTradingEngine:
             asset.index_trend_warned = False
             asset.confirmation_rel_volume = rel_vol or 0.0
 
-            vwap_diff = abs(vwap - asset.pml)
-            if vwap_diff <= 0.20:
-                asset.is_confluence_a_plus = True
-                asset.setup_type = SetupType.TYPE_A
-                asset.retest_level = asset.pml
-                asset.state = StrategyState.ARMED_A
-            elif vwap < asset.pml and asset.enable_type_b:
+            asset.retest_level_source = "PM"
+            near = self._near_retest_level(
+                asset, bar5, close5, vwap, ema9, atr, bar_time, is_long=False
+            )
+            if near is not None:
+                source, level = near
                 asset.is_confluence_a_plus = False
-                asset.setup_type = SetupType.TYPE_B
-                asset.retest_level = vwap  # frozen at confirmation
-                asset.state = StrategyState.ARMED_B
-            elif not asset.require_confluence_a:
-                asset.is_confluence_a_plus = False
-                asset.setup_type = SetupType.TYPE_A
-                asset.retest_level = asset.pml
-                asset.state = StrategyState.ARMED_A
+                asset.retest_level = level
+                asset.retest_level_source = source
+                if source == "VWAP" and asset.enable_type_b:
+                    asset.setup_type = SetupType.TYPE_B
+                    asset.state = StrategyState.ARMED_B
+                else:
+                    asset.setup_type = SetupType.TYPE_A
+                    asset.state = StrategyState.ARMED_A
             else:
-                return
+                vwap_diff = abs(vwap - asset.pml)
+                if vwap_diff <= 0.20:
+                    asset.is_confluence_a_plus = True
+                    asset.setup_type = SetupType.TYPE_A
+                    asset.retest_level = asset.pml
+                    asset.state = StrategyState.ARMED_A
+                elif vwap < asset.pml and asset.enable_type_b:
+                    asset.is_confluence_a_plus = False
+                    asset.setup_type = SetupType.TYPE_B
+                    asset.retest_level = vwap  # frozen at confirmation
+                    asset.state = StrategyState.ARMED_B
+                elif not asset.require_confluence_a:
+                    asset.is_confluence_a_plus = False
+                    asset.setup_type = SetupType.TYPE_A
+                    asset.retest_level = asset.pml
+                    asset.state = StrategyState.ARMED_A
+                else:
+                    return
 
+            source_note = (
+                ""
+                if asset.retest_level_source == "PM"
+                else f" [near {asset.retest_level_source}]"
+            )
             self.log_callback(
                 f"[{asset.symbol}] ARMED {asset.direction.value} "
                 f"({asset.setup_type.value}) at level ${asset.retest_level:.2f} "
-                f"(5m close ${close5:.2f})"
+                f"(5m close ${close5:.2f}){source_note}"
             )
 
     # ─── Retest and entry ───
@@ -1403,6 +1521,8 @@ class LiveTradingEngine:
             if asset.is_confluence_a_plus
             else (asset.setup_type.value if asset.setup_type else "TYPE_A")
         )
+        if asset.retest_level_source != "PM":
+            retest_label = f"{retest_label}_{asset.retest_level_source}"
         retest_low = float(retest_bar["low"]) if retest_bar else float(fill_price)
         retest_high = float(retest_bar["high"]) if retest_bar else float(fill_price)
 

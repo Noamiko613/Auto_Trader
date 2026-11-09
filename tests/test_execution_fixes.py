@@ -807,6 +807,71 @@ def test_entry_window_start_blocks_early_entries(tmp_path):
     )
 
 
+def _near_setup_bars():
+    bars = []
+    for minute in range(15):
+        ts = f"2026-10-22T09:{30 + minute:02d}:00"
+        close = 101.0 + minute * 0.15
+        bars.append(bar(ts, close - 0.1, close + 0.2, close - 0.2, close))
+    return bars
+
+
+def test_near_retest_uses_support_between_pm_level_and_close(tmp_path):
+    engine, _ = make_engine(tmp_path)
+    engine.enable_near_retest = True
+    engine.near_retest_trigger_atr = 1.0
+    asset = engine.assets["QQQ"]
+    asset.pmh, asset.pml = 100.0, 99.0
+    seed_bars(engine, _near_setup_bars())
+
+    engine._check_confirmation(
+        asset,
+        {
+            "timestamp": pd.Timestamp("2026-10-22 09:40:00"),
+            "open": 102.0,
+            "high": 103.2,
+            "low": 101.8,
+            "close": 103.0,
+            "volume": 1000.0,
+        },
+        vwap=102.0,
+        ema9=102.5,
+        atr=1.0,
+        bar_time=pd.Timestamp("2026-10-22 09:45:00"),
+    )
+
+    assert asset.state in (StrategyState.ARMED_A, StrategyState.ARMED_B)
+    assert asset.retest_level > asset.pmh
+    assert asset.retest_level < 103.0
+    assert asset.retest_level_source != "PM"
+
+
+def test_near_retest_is_off_by_default(tmp_path):
+    engine, _ = make_engine(tmp_path)
+    asset = engine.assets["QQQ"]
+    asset.pmh, asset.pml = 100.0, 99.0
+    seed_bars(engine, _near_setup_bars())
+
+    engine._check_confirmation(
+        asset,
+        {
+            "timestamp": pd.Timestamp("2026-10-22 09:40:00"),
+            "open": 102.0,
+            "high": 103.2,
+            "low": 101.8,
+            "close": 103.0,
+            "volume": 1000.0,
+        },
+        vwap=102.0,
+        ema9=102.5,
+        atr=1.0,
+        bar_time=pd.Timestamp("2026-10-22 09:45:00"),
+    )
+
+    assert asset.retest_level == pytest.approx(100.0)
+    assert asset.retest_level_source == "PM"
+
+
 def test_deep_retest_penetration_voids_setup(tmp_path):
     """A wick far through the level means the level failed, not a retest."""
     engine, messages = make_engine(tmp_path)

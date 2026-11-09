@@ -299,6 +299,8 @@ def run_trader(
     max_gap_pct: float = 0.03,
     require_rejection_candle: bool = True,
     require_index_trend: bool = True,
+    enable_near_retest: bool = True,
+    near_retest_trigger_atr: float = 1.5,
     max_option_spread: float = 0.15,
     max_option_spread_pct: float = 0.0075,
     min_option_open_interest: int = 100,
@@ -348,6 +350,7 @@ def run_trader(
     print(f"Risk Budget:   ${risk_budget:,.0f}/trade | Max Contracts: {max_contracts}")
     print(f"Targets:       T1 >= {min_t1_r:.1f}R | T2 {t2_min_r:.1f}-{t2_max_r:.1f}R | Trim {trim_fraction*100:.0f}%")
     print(f"Filters:       Gap max {max_gap_pct*100:.1f}% | RelVol {min_relative_volume:.1f}x | Rejection candle {require_rejection_candle} | Index trend {require_index_trend}")
+    print(f"Near retest:   {'ON' if enable_near_retest else 'OFF'} (trigger {near_retest_trigger_atr:.1f} ATR)")
     print(f"Option Costs:  max spread ${max_option_spread:.2f} / {max_option_spread_pct*100:.2f}% | min OI {min_option_open_interest}")
     print(f"Log Output:    {log_file}")
     print(f"Trade Journal: logs/trade_log.txt (JSON: logs/trades.json)")
@@ -365,6 +368,7 @@ def run_trader(
         f"max_gap={max_gap_pct} "
         f"rejection_candle={require_rejection_candle} "
         f"index_trend={require_index_trend} "
+        f"near_retest={enable_near_retest} near_trigger_atr={near_retest_trigger_atr} "
         f"max_spread={max_option_spread}/{max_option_spread_pct} "
         f"min_oi={min_option_open_interest}"
     )
@@ -413,6 +417,8 @@ def run_trader(
         max_entry_distance_atr=max_entry_distance_atr,
         max_gap_pct=max_gap_pct,
         require_index_trend=require_index_trend,
+        enable_near_retest=enable_near_retest,
+        near_retest_trigger_atr=near_retest_trigger_atr,
         max_option_spread=max_option_spread,
         max_option_spread_pct=max_option_spread_pct,
         min_option_open_interest=min_option_open_interest,
@@ -534,6 +540,8 @@ if __name__ == "__main__":
     parser.add_argument("--max-gap-pct", type=float, default=0.03, help="Skip the day only when the open gaps more than this fraction from prior close (default: 0.03 = 3%%)")
     parser.add_argument("--no-rejection-candle", dest="require_rejection_candle", action="store_false", default=True, help="Disable the close-in-third candle quality filter")
     parser.add_argument("--no-index-trend", dest="require_index_trend", action="store_false", default=True, help="Disable the QQQ/SPY trend filter")
+    parser.add_argument("--no-near-retest", dest="enable_near_retest", action="store_false", default=True, help="Disable the nearer VWAP/EMA/opening-range retest mode for extended confirmations")
+    parser.add_argument("--near-retest-trigger-atr", type=float, default=1.5, help="Only use a nearer retest level when the confirmation is at least this many ATR beyond the premarket level (default: 1.5)")
     parser.add_argument("--max-option-spread", type=float, default=0.15, help="Max absolute option bid/ask spread in dollars (default: 0.15)")
     parser.add_argument("--max-option-spread-pct", type=float, default=0.0075, help="Max option spread as a fraction of mid (default: 0.0075 = 0.75%%)")
     parser.add_argument("--min-option-oi", type=int, default=100, help="Minimum option open interest (default: 100)")
@@ -568,6 +576,8 @@ if __name__ == "__main__":
         max_gap_pct=args.max_gap_pct,
         require_rejection_candle=args.require_rejection_candle,
         require_index_trend=args.require_index_trend,
+        enable_near_retest=args.enable_near_retest,
+        near_retest_trigger_atr=args.near_retest_trigger_atr,
         max_option_spread=args.max_option_spread,
         max_option_spread_pct=args.max_option_spread_pct,
         min_option_open_interest=args.min_option_oi,

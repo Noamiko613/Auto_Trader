@@ -47,6 +47,8 @@ class PremarketRetestStrategy(bt.Strategy):
         ('max_retest_range_atr', 1.5),
         ('min_relative_volume', 1.0),
         ('max_entry_distance_atr', 0.50),
+        ('enable_near_retest', False),   # Use VWAP/5m-EMA/opening-range when confirmation is extended
+        ('near_retest_trigger_atr', 1.5),# Minimum extension beyond PM level to switch
         ('max_hold_minutes', 0),         # 0 = disabled (the spec has no 30-min exit)
         ('require_confluence_for_type_a', False), # If True, only take Type A if VWAP aligns (A+ Confluence)
         ('entry_window_start', datetime.time(9, 45)),
@@ -76,6 +78,9 @@ class PremarketRetestStrategy(bt.Strategy):
         self.setup_type = None
         self.direction = None
         self.retest_level = 0.0
+        self.retest_level_source = "PM"
+        self.or_high = None
+        self.or_low = None
         self.armed_time = None
         self.armed_bars = 0
         self.confirmation_price = 0.0
@@ -176,7 +181,15 @@ class PremarketRetestStrategy(bt.Strategy):
             self.daily_trade_count = 0
             self.had_loss_today = False
             self.traded_levels_today.clear()
+            self.retest_level_source = "PM"
+            self.or_high = None
+            self.or_low = None
             self.state = StrategyState.IDLE
+
+        # Capture the completed 09:30-09:35 opening range for nearer retests.
+        if self.or_high is None and current_time >= datetime.time(9, 35) and len(self.data5m) > 0:
+            self.or_high = float(self.data5m.high[0])
+            self.or_low = float(self.data5m.low[0])
 
         # 1. End of Day Flatten (15:30 ET)
         if current_time >= self.p.eod_flatten_time:
@@ -233,6 +246,53 @@ class PremarketRetestStrategy(bt.Strategy):
 
         self.daily_gated = False
 
+    def _near_retest_level(self, close5m, vwap_val, ema9_1m, atr, is_long):
+        """Return a nearer support when the confirmation is already extended."""
+        if not self.p.enable_near_retest:
+            return None
+        pmh = self.data1m.pmh[0]
+        pml = self.data1m.pml[0]
+        original = pmh if is_long else pml
+        extension = (close5m - original) if is_long else (original - close5m)
+        if extension < self.p.near_retest_trigger_atr * atr:
+            return None
+
+        # Compute the 5-minute EMA without a backtrader indicator so its
+        # minperiod does not suppress `next()` until 45 minutes into the day.
+        closes = [
+            float(self.data5m.close[-i])
+            for i in range(min(len(self.data5m), 50) - 1, -1, -1)
+        ]
+        if closes:
+            ema9_5m = closes[0]
+            alpha = 2.0 / 10.0
+            for value in closes[1:]:
+                ema9_5m = alpha * value + (1.0 - alpha) * ema9_5m
+        else:
+            ema9_5m = 0.0
+
+        candidates = []
+        if is_long:
+            for source, level in (
+                ("VWAP", vwap_val),
+                ("EMA9_1M", ema9_1m),
+                ("EMA9_5M", ema9_5m),
+                ("ORH", self.or_high),
+            ):
+                if level is not None and original + 1e-9 < level < close5m - 1e-9:
+                    candidates.append((source, level))
+            return max(candidates, key=lambda item: item[1]) if candidates else None
+
+        for source, level in (
+            ("VWAP", vwap_val),
+            ("EMA9_1M", ema9_1m),
+            ("EMA9_5M", ema9_5m),
+            ("ORL", self.or_low),
+        ):
+            if level is not None and close5m + 1e-9 < level < original - 1e-9:
+                candidates.append((source, level))
+        return min(candidates, key=lambda item: item[1]) if candidates else None
+
     def _check_confirmation(self):
         atr = self.get_atr5m()
         buffer = max(0.02, self.p.buffer_mult * atr)
@@ -287,31 +347,46 @@ class PremarketRetestStrategy(bt.Strategy):
             self.armed_time = self.data1m.datetime.datetime(0)
             self.armed_bars = 0
 
-            # Confluence Check
-            vwap_diff = abs(vwap_val - pmh)
-            if vwap_diff <= self.p.confluence_threshold:
-                self.is_confluence_a_plus = True
-                self.setup_type = SetupType.TYPE_A
-                self.retest_level = pmh
-                self.state = StrategyState.ARMED_A
-            elif vwap_val > pmh and self.p.enable_type_b:
+            # Confluence Check, or a nearer support after an extended breakout
+            self.retest_level_source = "PM"
+            near = self._near_retest_level(close5m, vwap_val, ema9_val, atr, True)
+            if near is not None:
+                source, level = near
                 self.is_confluence_a_plus = False
-                self.setup_type = SetupType.TYPE_B
-                self.retest_level = vwap_val
-                self.state = StrategyState.ARMED_B
-            elif not self.p.require_confluence_for_type_a:
-                self.is_confluence_a_plus = False
-                self.setup_type = SetupType.TYPE_A
-                self.retest_level = pmh
-                self.state = StrategyState.ARMED_A
+                self.retest_level = level
+                self.retest_level_source = source
+                if source == "VWAP" and self.p.enable_type_b:
+                    self.setup_type = SetupType.TYPE_B
+                    self.state = StrategyState.ARMED_B
+                else:
+                    self.setup_type = SetupType.TYPE_A
+                    self.state = StrategyState.ARMED_A
             else:
-                return  # Skip standalone Type A without confluence
+                vwap_diff = abs(vwap_val - pmh)
+                if vwap_diff <= self.p.confluence_threshold:
+                    self.is_confluence_a_plus = True
+                    self.setup_type = SetupType.TYPE_A
+                    self.retest_level = pmh
+                    self.state = StrategyState.ARMED_A
+                elif vwap_val > pmh and self.p.enable_type_b:
+                    self.is_confluence_a_plus = False
+                    self.setup_type = SetupType.TYPE_B
+                    self.retest_level = vwap_val
+                    self.state = StrategyState.ARMED_B
+                elif not self.p.require_confluence_for_type_a:
+                    self.is_confluence_a_plus = False
+                    self.setup_type = SetupType.TYPE_A
+                    self.retest_level = pmh
+                    self.state = StrategyState.ARMED_A
+                else:
+                    return  # Skip standalone Type A without confluence
 
             self.setup_records.append({
                 "time": self.armed_time,
                 "direction": "LONG",
                 "setup_type": "A_PLUS" if self.is_confluence_a_plus else self.setup_type.value,
                 "level": self.retest_level,
+                "level_source": self.retest_level_source,
                 "confirmed": True,
                 "retested": False
             })
@@ -336,30 +411,45 @@ class PremarketRetestStrategy(bt.Strategy):
             self.armed_time = self.data1m.datetime.datetime(0)
             self.armed_bars = 0
 
-            vwap_diff = abs(vwap_val - pml)
-            if vwap_diff <= self.p.confluence_threshold:
-                self.is_confluence_a_plus = True
-                self.setup_type = SetupType.TYPE_A
-                self.retest_level = pml
-                self.state = StrategyState.ARMED_A
-            elif vwap_val < pml and self.p.enable_type_b:
+            self.retest_level_source = "PM"
+            near = self._near_retest_level(close5m, vwap_val, ema9_val, atr, False)
+            if near is not None:
+                source, level = near
                 self.is_confluence_a_plus = False
-                self.setup_type = SetupType.TYPE_B
-                self.retest_level = vwap_val
-                self.state = StrategyState.ARMED_B
-            elif not self.p.require_confluence_for_type_a:
-                self.is_confluence_a_plus = False
-                self.setup_type = SetupType.TYPE_A
-                self.retest_level = pml
-                self.state = StrategyState.ARMED_A
+                self.retest_level = level
+                self.retest_level_source = source
+                if source == "VWAP" and self.p.enable_type_b:
+                    self.setup_type = SetupType.TYPE_B
+                    self.state = StrategyState.ARMED_B
+                else:
+                    self.setup_type = SetupType.TYPE_A
+                    self.state = StrategyState.ARMED_A
             else:
-                return  # Skip standalone Type A without confluence
+                vwap_diff = abs(vwap_val - pml)
+                if vwap_diff <= self.p.confluence_threshold:
+                    self.is_confluence_a_plus = True
+                    self.setup_type = SetupType.TYPE_A
+                    self.retest_level = pml
+                    self.state = StrategyState.ARMED_A
+                elif vwap_val < pml and self.p.enable_type_b:
+                    self.is_confluence_a_plus = False
+                    self.setup_type = SetupType.TYPE_B
+                    self.retest_level = vwap_val
+                    self.state = StrategyState.ARMED_B
+                elif not self.p.require_confluence_for_type_a:
+                    self.is_confluence_a_plus = False
+                    self.setup_type = SetupType.TYPE_A
+                    self.retest_level = pml
+                    self.state = StrategyState.ARMED_A
+                else:
+                    return  # Skip standalone Type A without confluence
 
             self.setup_records.append({
                 "time": self.armed_time,
                 "direction": "SHORT",
                 "setup_type": "A_PLUS" if self.is_confluence_a_plus else self.setup_type.value,
                 "level": self.retest_level,
+                "level_source": self.retest_level_source,
                 "confirmed": True,
                 "retested": False
             })
