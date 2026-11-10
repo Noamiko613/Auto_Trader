@@ -50,6 +50,19 @@ Do not regress these without an explicit user decision:
 - **T1** trims the configured fraction (default 1/3) on the first bar extreme
   that prints the session HOD/LOD, not on a close. Stop then moves to
   breakeven. The setup is skipped if T1 is closer than `1.5R` from entry.
+- **Continuation (trend-day fallback)**: after a 5m confirmation close beyond
+  PMH/PML, if the next completed 5m bar does *not* touch the retest level and
+  closes beyond the confirmation candle's high (long) / low (short) within
+  `1.0 × ATR`, enter at that 5m close as `TYPE_C`. The stop is the tighter of
+  the confirmation candle low/high ± `$0.05` and a `1.0 × ATR` volatility
+  stop; the same 1R formula, hard stop, and pre-T1 5m-close stop apply. T1 is
+  HOD/LOD + `0.5 × premarket range`, floored at `1.5R`; T2 is T1 + `0.5 ×
+  premarket range`, clamped `2R–3R`. Extension expiry waits for the first
+  completed 5m bar after confirmation so a fast trend cannot expire the setup
+  before the continuation close is evaluated. The live launcher defaults it
+  ON; the engine default is OFF for tests; `--no-continuation` disables it and
+  `--max-continuation-entry-atr` / `--continuation-stop-atr` expose the
+  thresholds.
 - **Runner** trails the prior completed 5-minute low (long) / high (short),
   never below/above breakeven. The 9-EMA assist is no longer mixed into the
   primary trail.
@@ -103,7 +116,7 @@ Do not regress these without an explicit user decision:
 .venv\Scripts\python.exe -m py_compile run_live_trader.py src/execution/live_engine.py src/execution/alpaca_executor.py src/execution/trade_logger.py src/strategy/premarket_retest.py
 ```
 
-Expected: all tests pass (40 as of `3ae78e6`).
+Expected: all tests pass (45 as of `b6cc70c`).
 
 Known pre-existing issue: running bare `pytest -q` from the repo root also
 collects `test_optimized_portfolio.py`, which needs
@@ -114,7 +127,7 @@ Use `pytest tests -q` unless the data is present.
 
 - Branch: `feature/profitability-fixes`
 - Latest execution/status commit:
-  `1660bd2 feat(engine): retest nearer trend support on extended confirmations`
+  `b6cc70c feat(engine): add trend-day continuation entry with farther targets`
 - The Nov 2-3 zero-trade run exposed a stale-ATR bug: the daemon had seeded
   `atr_history` from Oct 29 at startup and never refreshed it at a daily reset.
   That collapsed the `1.2 × ATR` extension/room/retest thresholds, so 29 armed
@@ -174,12 +187,30 @@ Use `pytest tests -q` unless the data is present.
   produce zero trades on this kind of trend day.
 - Remaining trend-day blocker: when the entry is near the session high, T1
   (the session HOD/LOD) is too close for `min_t1_r` and the room gate. A nearer
-  retest fixes the level, not the target. A continuation entry or a target
-  beyond HOD/LOD is the next strategy decision; do not loosen the retest or
-  stop rules to force a fill.
-- Test suite is 42 passing tests after the ATR, relative-volume, extension,
-  entry-window, deep-penetration, trend-log-order, and near-retest regression
-  tests; `py_compile` is clean.
+  retest fixes the level, not the target. The user chose "add continuation
+  entry + farther targets" on Nov 9, so `TYPE_C` was added. It requires a
+  completed 5m close beyond the confirmation candle high/low, does not require
+  a retest of the level, and only fires within `1.0 × ATR` of the signal bar.
+  The stop is the tighter of the signal candle low/high ± `$0.05` and a
+  `1.0 × ATR` volatility stop. T1 is HOD/LOD + `0.5 × premarket range`, floored
+  at `1.5R`; T2 is T1 + `0.5 × premarket range`, clamped `2R–3R`. Extension
+  expiry is deferred until the first completed 5m bar after confirmation so the
+  setup cannot die on an intermediate 1m bar before continuation is checked.
+- Continuation backtest, Nov 2-9 on QQQ/SPY/AMD/TSLA/AAPL/AMZN: **6 entries,
+  4 wins, 2 losses, +$632, +4.40R** (Nov 2 AMZN +2.01R; Nov 4 QQQ `-1.0R`;
+  Nov 5 QQQ +2.0R and AMZN +0.94R; Nov 6 SPY `-1.0R`; Nov 9 QQQ +1.45R). The
+  near-only baseline was 2 entries, 1 win, 1 loss, +$48, +1.34R; strict was
+  1 entry, 0 wins, 1 loss, -$162, -0.99R. A `0.5 × ATR` continuation stop was
+  too tight (four hard stops), so the default is `1.0 × ATR`. This is a
+  six-session sample, not proof of an edge.
+- Nov 9 continuation replay: QQQ entered at `$671.92` with stop `$671.14`,
+  hard stop `$670.89`, T1 `$673.46`, T2 `$674.63`; T1 hit and the runner
+  exited near breakeven as a small win. SPY did not take the continuation
+  because its 5m bar touched the near retest level, so the retest path kept
+  priority.
+- Test suite is 45 passing tests after the ATR, relative-volume, extension,
+  entry-window, deep-penetration, trend-log-order, near-retest, and
+  continuation regression tests; `py_compile` is clean.
 - Every daemon start writes a `STARTUP code=<git> ...` line to
   `logs/live_trader.log` with the checked-out commit and the active risk,
   target, filter, and option-cost settings. After any deploy, confirm that line
@@ -203,6 +234,7 @@ Use `pytest tests -q` unless the data is present.
   `risk_budget=200`, `max_contracts=3`, `entry_start=09:45`, `min_t1_r=1.5`,
   trim `1/3`, T2 `2R-3R`, relative volume `1.0x`, extreme-gap cap `3.0%`,
   rejection candle on, index trend on, near-retest on (`1.5 × ATR` trigger),
+  continuation on (`1.0 × ATR` max chase, `1.0 × ATR` stop),
   option spread caps `$0.15` / `0.75%`, min OI `100`. All are CLI flags;
   engine defaults keep the older behavior for unit tests.
 - Opportunity filters and execution rules are deliberately separate. The gap
