@@ -12,6 +12,7 @@ class StrategyState(Enum):
 class SetupType(Enum):
     TYPE_A = "TYPE_A"        # PM Level Retest
     TYPE_B = "TYPE_B"        # VWAP Retest
+    TYPE_C = "TYPE_C"        # Continuation after an extended breakout
 
 
 class TradeDirection(Enum):

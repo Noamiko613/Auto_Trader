@@ -872,6 +872,102 @@ def test_near_retest_is_off_by_default(tmp_path):
     assert asset.retest_level_source == "PM"
 
 
+def continuation_setup_bars():
+    """Premarket range, a 5m breakout signal, then a 5m continuation close."""
+    return [
+        # PMH 100.00 / PML 98.00 -> pm_range 2.00.
+        bar("2026-10-22T04:00:00", 99.0, 100.0, 98.0, 99.0),
+        # Confirmation 5m candle: high 101.20, low 100.00, close 100.90.
+        bar("2026-10-22T09:30:00", 100.1, 100.3, 100.0, 100.2),
+        bar("2026-10-22T09:31:00", 100.2, 100.5, 100.1, 100.4),
+        bar("2026-10-22T09:32:00", 100.4, 100.8, 100.3, 100.6),
+        bar("2026-10-22T09:33:00", 100.6, 101.0, 100.5, 100.8),
+        bar("2026-10-22T09:34:00", 100.8, 101.2, 100.6, 100.9),
+        # Next 5m candle holds above the signal high; low 100.80 does not
+        # retest the 100.00 level. Close 101.50 is the continuation entry.
+        bar("2026-10-22T09:35:00", 100.9, 101.3, 100.8, 101.1),
+        bar("2026-10-22T09:36:00", 101.1, 101.4, 101.0, 101.2),
+        bar("2026-10-22T09:37:00", 101.2, 101.6, 101.1, 101.4),
+        bar("2026-10-22T09:38:00", 101.4, 101.7, 101.3, 101.6),
+        bar("2026-10-22T09:39:00", 101.6, 101.8, 101.5, 101.5),
+    ]
+
+
+def test_continuation_entry_after_5m_close_above_signal_high(tmp_path):
+    engine, messages = make_engine(tmp_path)
+    engine.enable_continuation = True
+    engine.entry_start_time = datetime.time(9, 35)
+    engine.min_t1_r = 1.5
+
+    for i, b in enumerate(continuation_setup_bars()):
+        engine.on_new_bar("QQQ", b)
+        if i == 0:
+            # Give the replay a stable ATR(14) seed for the target math.
+            engine.atr_history["QQQ"] = [1.0] * 14
+
+    asset = engine.assets["QQQ"]
+    assert asset.state == StrategyState.IN_POSITION
+    assert asset.setup_type == SetupType.TYPE_C
+    assert asset.entry_underlying_price == pytest.approx(101.5)
+    assert asset.stop_price < asset.entry_underlying_price
+    assert asset.target_hod_lod > 101.8  # T1 extends beyond the session HOD
+    assert asset.target_t2 > asset.target_hod_lod
+    assert any("CONTINUATION LONG" in m for m in messages)
+    assert any("ENTRY TRIGGERED" in m for m in messages)
+
+    trade = list(engine.trade_logger.trades.values())[0]
+    assert trade.setup_type == "TYPE_C"
+    assert trade.retest_level == pytest.approx(100.0)  # confirmation low
+    assert trade.initial_stop_price == pytest.approx(
+        trade.entry_underlying_price - 1.0, abs=0.05
+    )
+    assert trade.initial_risk_points == pytest.approx(
+        abs(trade.entry_underlying_price - trade.initial_stop_price) + 0.25,
+        abs=0.02,
+    )
+    assert trade.target_t1 >= (
+        trade.entry_underlying_price + 1.5 * trade.initial_risk_points - 0.01
+    )
+
+
+def test_continuation_skips_when_close_is_too_far_beyond_signal(tmp_path):
+    engine, messages = make_engine(tmp_path)
+    engine.enable_continuation = True
+    engine.entry_start_time = datetime.time(9, 35)
+
+    bars = continuation_setup_bars()[:-5]  # through the 09:34 signal candle
+    bars += [
+        # The next 5m close is 1.8 ATR beyond the signal high: chasing.
+        bar("2026-10-22T09:35:00", 101.8, 102.2, 101.7, 102.0),
+        bar("2026-10-22T09:36:00", 102.0, 102.6, 101.9, 102.4),
+        bar("2026-10-22T09:37:00", 102.4, 102.8, 102.3, 102.6),
+        bar("2026-10-22T09:38:00", 102.6, 103.0, 102.5, 102.9),
+        bar("2026-10-22T09:39:00", 102.9, 103.2, 102.8, 103.0),
+    ]
+    for i, b in enumerate(bars):
+        engine.on_new_bar("QQQ", b)
+        if i == 0:
+            engine.atr_history["QQQ"] = [1.0] * 14
+
+    asset = engine.assets["QQQ"]
+    assert asset.daily_trade_count == 0
+    assert asset.state != StrategyState.IN_POSITION
+    assert any("CONTINUATION SKIPPED" in m and "no chasing" in m for m in messages), "\n".join(messages)
+
+
+def test_continuation_is_off_by_default(tmp_path):
+    engine, _ = make_engine(tmp_path)
+    engine.entry_start_time = datetime.time(9, 35)
+    for i, b in enumerate(continuation_setup_bars()):
+        engine.on_new_bar("QQQ", b)
+        if i == 0:
+            engine.atr_history["QQQ"] = [1.0] * 14
+
+    asset = engine.assets["QQQ"]
+    assert asset.state in (StrategyState.ARMED_A, StrategyState.ARMED_B)
+    assert asset.daily_trade_count == 0
+
+
 def test_deep_retest_penetration_voids_setup(tmp_path):
     """A wick far through the level means the level failed, not a retest."""
     engine, messages = make_engine(tmp_path)

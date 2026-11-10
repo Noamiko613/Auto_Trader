@@ -49,6 +49,9 @@ class PremarketRetestStrategy(bt.Strategy):
         ('max_entry_distance_atr', 0.50),
         ('enable_near_retest', False),   # Use VWAP/5m-EMA/opening-range when confirmation is extended
         ('near_retest_trigger_atr', 1.5),# Minimum extension beyond PM level to switch
+        ('enable_continuation', False),  # Trend-day fallback: 5m close beyond the signal candle
+        ('max_continuation_entry_atr', 1.0), # Max chase beyond the signal candle
+        ('continuation_stop_atr', 1.0),  # Volatility stop for continuation entries
         ('max_hold_minutes', 0),         # 0 = disabled (the spec has no 30-min exit)
         ('require_confluence_for_type_a', False), # If True, only take Type A if VWAP aligns (A+ Confluence)
         ('entry_window_start', datetime.time(9, 45)),
@@ -84,6 +87,10 @@ class PremarketRetestStrategy(bt.Strategy):
         self.armed_time = None
         self.armed_bars = 0
         self.confirmation_price = 0.0
+        self.confirmation_high = 0.0
+        self.confirmation_low = 0.0
+        self.confirmation_5m_dt = None
+        self.last_continuation_5m_dt = None
         self.max_extension = 0.0
         self.min_extension = 0.0
         self.is_confluence_a_plus = False
@@ -182,6 +189,10 @@ class PremarketRetestStrategy(bt.Strategy):
             self.had_loss_today = False
             self.traded_levels_today.clear()
             self.retest_level_source = "PM"
+            self.confirmation_high = 0.0
+            self.confirmation_low = 0.0
+            self.confirmation_5m_dt = None
+            self.last_continuation_5m_dt = None
             self.or_high = None
             self.or_low = None
             self.state = StrategyState.IDLE
@@ -343,6 +354,10 @@ class PremarketRetestStrategy(bt.Strategy):
 
             self.direction = TradeDirection.LONG
             self.confirmation_price = close5m
+            self.confirmation_high = float(self.data5m.high[0])
+            self.confirmation_low = float(self.data5m.low[0])
+            self.confirmation_5m_dt = self.data5m.datetime.datetime(0)
+            self.last_continuation_5m_dt = None
             self.max_extension = close5m
             self.armed_time = self.data1m.datetime.datetime(0)
             self.armed_bars = 0
@@ -407,6 +422,10 @@ class PremarketRetestStrategy(bt.Strategy):
 
             self.direction = TradeDirection.SHORT
             self.confirmation_price = close5m
+            self.confirmation_high = float(self.data5m.high[0])
+            self.confirmation_low = float(self.data5m.low[0])
+            self.confirmation_5m_dt = self.data5m.datetime.datetime(0)
+            self.last_continuation_5m_dt = None
             self.min_extension = close5m
             self.armed_time = self.data1m.datetime.datetime(0)
             self.armed_bars = 0
@@ -454,9 +473,86 @@ class PremarketRetestStrategy(bt.Strategy):
                 "retested": False
             })
 
+    def _check_continuation_entry(self):
+        """Mirror the live trend-day continuation entry on completed 5m bars."""
+        if not self.p.enable_continuation:
+            return False
+        if self.data5m is self.data1m or self.confirmation_5m_dt is None:
+            return False
+
+        dt5 = self.data5m.datetime.datetime(0)
+        if dt5 <= self.confirmation_5m_dt:
+            return False
+        if self.last_continuation_5m_dt == dt5:
+            return False
+        self.last_continuation_5m_dt = dt5
+
+        atr = self.get_atr5m()
+        close5m = float(self.data5m.close[0])
+        high5 = float(self.data5m.high[0])
+        low5 = float(self.data5m.low[0])
+        is_long = self.direction == TradeDirection.LONG
+        trigger = self.confirmation_high if is_long else self.confirmation_low
+        if trigger <= 0:
+            return False
+
+        distance = (close5m - trigger) if is_long else (trigger - close5m)
+        if distance <= 1e-9:
+            return False
+        if (
+            self.p.max_continuation_entry_atr > 0
+            and distance > self.p.max_continuation_entry_atr * atr
+        ):
+            self.log(
+                f"CONTINUATION SKIP: 5m close {close5m:.2f} is {distance:.2f} "
+                f"beyond signal {'high' if is_long else 'low'} {trigger:.2f} "
+                f"(> {self.p.max_continuation_entry_atr:.2f} x ATR)"
+            )
+            return False
+
+        # A bar that actually touched the retest level must go through the
+        # normal retest rules first. Continuation is only for the no-pullback
+        # case.
+        level = self.retest_level
+        if is_long and level > 0 and low5 <= level + 1e-9:
+            return False
+        if not is_long and level > 0 and high5 >= level - 1e-9:
+            return False
+
+        if is_long:
+            self.max_extension = max(self.max_extension, high5)
+        else:
+            self.min_extension = min(self.min_extension, low5)
+        self.setup_type = SetupType.TYPE_C
+        self.retest_level_source = "CONT"
+        self.log(
+            f"CONTINUATION {self.direction.value}: 5m close {close5m:.2f} "
+            f"{'above' if is_long else 'below'} signal "
+            f"{'high' if is_long else 'low'} {trigger:.2f} "
+            f"({distance / atr:.2f}x ATR)"
+        )
+        self._execute_entry(
+            fill_price=close5m,
+            level=self.confirmation_low if is_long else self.confirmation_high,
+            continuation=True,
+        )
+        return True
+
     def _check_retest_and_expiry(self):
         self.armed_bars += 1
         atr = self.get_atr5m()
+        self._check_continuation_entry()
+        if self.state not in (StrategyState.ARMED_A, StrategyState.ARMED_B):
+            return
+        defer_extension = False
+        if (
+            self.p.enable_continuation
+            and self.data5m is not self.data1m
+            and self.confirmation_5m_dt is not None
+        ):
+            defer_extension = (
+                self.data5m.datetime.datetime(0) <= self.confirmation_5m_dt
+            )
         tolerance = max(0.03, self.p.tolerance_mult * atr)
 
         low = self.data1m.low[0]
@@ -472,8 +568,10 @@ class PremarketRetestStrategy(bt.Strategy):
                 self.confirmation_price if self.confirmation_price > 0 else target_level
             )
             if (
-                self.max_extension - extension_anchor
-            ) >= self.p.max_extension_atr * atr:
+                not defer_extension
+                and (self.max_extension - extension_anchor)
+                >= self.p.max_extension_atr * atr
+            ):
                 self.state = StrategyState.IDLE
                 return
 
@@ -505,8 +603,10 @@ class PremarketRetestStrategy(bt.Strategy):
                 self.confirmation_price if self.confirmation_price > 0 else target_level
             )
             if (
-                extension_anchor - self.min_extension
-            ) >= self.p.max_extension_atr * atr:
+                not defer_extension
+                and (extension_anchor - self.min_extension)
+                >= self.p.max_extension_atr * atr
+            ):
                 self.state = StrategyState.IDLE
                 return
 
@@ -568,16 +668,63 @@ class PremarketRetestStrategy(bt.Strategy):
             return False
         return True
 
-    def _execute_entry(self, fill_price: float, level: float):
+    def _execute_entry(
+        self, fill_price: float, level: float, continuation: bool = False
+    ):
         atr = self.get_atr5m()
         pm_range = max(0.50, self.data1m.pmh[0] - self.data1m.pml[0])
+        if continuation:
+            self.setup_type = SetupType.TYPE_C
 
         if self.direction == TradeDirection.LONG:
-            stop_price = level - self.p.initial_stop_buffer
+            structural_stop = (
+                level - self.p.initial_stop_buffer if level > 0 else None
+            )
+            vol_stop = (
+                fill_price - self.p.continuation_stop_atr * atr
+                if continuation
+                else None
+            )
+            if continuation and vol_stop is not None:
+                stop_price = max(
+                    [s for s in (structural_stop, vol_stop) if s is not None]
+                )
+                if stop_price >= fill_price:
+                    stop_price = vol_stop
+            else:
+                stop_price = (
+                    structural_stop if structural_stop is not None else vol_stop
+                )
+            if stop_price is None or stop_price >= fill_price:
+                stop_price = fill_price - max(0.5 * atr, 0.20)
             target_t1 = max(self.max_extension, fill_price)
+            if continuation:
+                target_t1 = self.max_extension + 0.5 * pm_range
         else:
-            stop_price = level + self.p.initial_stop_buffer
+            structural_stop = (
+                level + self.p.initial_stop_buffer if level > 0 else None
+            )
+            vol_stop = (
+                fill_price + self.p.continuation_stop_atr * atr
+                if continuation
+                else None
+            )
+            if continuation and vol_stop is not None:
+                stop_price = min(
+                    [s for s in (structural_stop, vol_stop) if s is not None]
+                )
+                if stop_price <= fill_price:
+                    stop_price = vol_stop
+            else:
+                stop_price = (
+                    structural_stop if structural_stop is not None else vol_stop
+                )
+            if stop_price is None or stop_price <= fill_price:
+                stop_price = fill_price + max(0.5 * atr, 0.20)
             target_t1 = min(self.min_extension, fill_price)
+            if continuation:
+                base = self.min_extension if self.min_extension > 0 else fill_price
+                target_t1 = base - 0.5 * pm_range
 
         stop_distance = abs(fill_price - stop_price)
         risk_points = max(
@@ -590,6 +737,16 @@ class PremarketRetestStrategy(bt.Strategy):
             if self.direction == TradeDirection.LONG
             else round(fill_price + risk_points, 2)
         )
+
+        # A continuation starts near the HOD/LOD. Keep the measured
+        # HOD + 0.5 x premarket-range target when it pays at least 1.5R;
+        # otherwise extend T1 to the minimum 1.5R distance.
+        if continuation and self.p.min_t1_r > 0:
+            min_t1_distance = self.p.min_t1_r * risk_points
+            if self.direction == TradeDirection.LONG:
+                target_t1 = max(target_t1, fill_price + min_t1_distance)
+            else:
+                target_t1 = min(target_t1, fill_price - min_t1_distance)
 
         # T1 must pay for the real risk. If the session HOD/LOD is closer than
         # min_t1_r x R, skip the trade instead of entering negative geometry.

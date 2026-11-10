@@ -141,6 +141,10 @@ class AssetState:
     index_trend_warned: bool = False
     confirmation_rel_volume: float = 0.0
     retest_level_source: str = "PM"
+    confirmation_high: float = 0.0
+    confirmation_low: float = 0.0
+    confirmation_5m_ts: Optional[pd.Timestamp] = None
+    last_continuation_5m_ts: Optional[pd.Timestamp] = None
 
     # Position tracking
     contract_symbol: Optional[str] = None
@@ -207,6 +211,9 @@ class LiveTradingEngine:
         require_index_trend: bool = False,
         enable_near_retest: bool = False,
         near_retest_trigger_atr: float = 1.5,
+        enable_continuation: bool = False,
+        max_continuation_entry_atr: float = 1.0,
+        continuation_stop_atr: float = 1.0,
         max_option_spread: float = 0.15,
         max_option_spread_pct: float = 0.0075,
         min_option_open_interest: int = 100,
@@ -237,6 +244,9 @@ class LiveTradingEngine:
         self.require_index_trend = bool(require_index_trend)
         self.enable_near_retest = bool(enable_near_retest)
         self.near_retest_trigger_atr = max(0.0, float(near_retest_trigger_atr))
+        self.enable_continuation = bool(enable_continuation)
+        self.max_continuation_entry_atr = max(0.0, float(max_continuation_entry_atr))
+        self.continuation_stop_atr = max(0.1, float(continuation_stop_atr))
         self.max_option_spread = float(max_option_spread)
         self.max_option_spread_pct = float(max_option_spread_pct)
         self.min_option_open_interest = int(min_option_open_interest)
@@ -681,6 +691,10 @@ class LiveTradingEngine:
         asset.setup_type = None
         asset.direction = None
         asset.retest_level_source = "PM"
+        asset.confirmation_high = 0.0
+        asset.confirmation_low = 0.0
+        asset.confirmation_5m_ts = None
+        asset.last_continuation_5m_ts = None
         asset.armed_time = None
         asset.armed_bars = 0
         asset.last_5m_ts = None
@@ -1100,6 +1114,10 @@ class LiveTradingEngine:
 
             asset.direction = TradeDirection.LONG
             asset.confirmation_price = close5
+            asset.confirmation_high = float(bar5["high"])
+            asset.confirmation_low = float(bar5["low"])
+            asset.confirmation_5m_ts = bar5["timestamp"]
+            asset.last_continuation_5m_ts = None
             asset.max_extension = max(bar5["high"], close5)
             asset.min_extension = bar5["low"]
             asset.armed_time = _normalize_timestamp(bar_time).to_pydatetime()
@@ -1176,6 +1194,10 @@ class LiveTradingEngine:
 
             asset.direction = TradeDirection.SHORT
             asset.confirmation_price = close5
+            asset.confirmation_high = float(bar5["high"])
+            asset.confirmation_low = float(bar5["low"])
+            asset.confirmation_5m_ts = bar5["timestamp"]
+            asset.last_continuation_5m_ts = None
             asset.min_extension = min(bar5["low"], close5)
             asset.max_extension = bar5["high"]
             asset.armed_time = _normalize_timestamp(bar_time).to_pydatetime()
@@ -1305,6 +1327,97 @@ class LiveTradingEngine:
 
         return True
 
+    def _check_continuation_entry(
+        self,
+        asset: AssetState,
+        bar5: Optional[Dict[str, Any]],
+        bar_time: datetime.datetime,
+        atr: float,
+    ) -> bool:
+        """Enter a continuation after a 5m close holds beyond the signal bar.
+
+        This is the trend-day fallback. The original setup waits for a retest
+        of a level; on a gap-and-go day that retest may never come. Once the
+        confirmation 5m candle is complete, a later completed 5m close beyond
+        that candle's high (long) / low (short) is accepted as continuation.
+        The stop is the tighter of the confirmation candle's low/high ± $0.05
+        and a ``continuation_stop_atr`` volatility stop. T1 moves beyond the
+        session HOD/LOD by half the premarket range, so the target is not the
+        high that the entry is already sitting under.
+        """
+        if not self.enable_continuation or bar5 is None:
+            return False
+        if asset.confirmation_5m_ts is None:
+            return False
+        if bar5["timestamp"] <= asset.confirmation_5m_ts:
+            return False
+        if asset.last_continuation_5m_ts == bar5["timestamp"]:
+            return False
+
+        asset.last_continuation_5m_ts = bar5["timestamp"]
+        is_long = asset.direction == TradeDirection.LONG
+        trigger = asset.confirmation_high if is_long else asset.confirmation_low
+        if trigger <= 0:
+            return False
+
+        close = float(bar5["close"])
+        distance = (close - trigger) if is_long else (trigger - close)
+        if distance <= 1e-9:
+            return False
+
+        if (
+            self.max_continuation_entry_atr > 0
+            and distance > self.max_continuation_entry_atr * atr
+        ):
+            if not asset.chase_warned:
+                asset.chase_warned = True
+                side = "high" if is_long else "low"
+                self.log_callback(
+                    f"[{asset.symbol}] CONTINUATION SKIPPED: 5m close "
+                    f"${close:.2f} is ${distance:.2f} beyond confirmation "
+                    f"{side} ${trigger:.2f} "
+                    f"(> {self.max_continuation_entry_atr:.2f} x ATR); no chasing"
+                )
+            return False
+
+        if self.require_index_trend and asset.symbol not in ("QQQ", "SPY"):
+            trend = self._index_trend(pd.Timestamp(bar_time))
+            if (is_long and trend < 0) or (not is_long and trend > 0):
+                if not asset.index_trend_warned:
+                    asset.index_trend_warned = True
+                    self.log_callback(
+                        f"[{asset.symbol}] CONTINUATION SKIPPED: QQQ/SPY "
+                        f"trend is against the continuation"
+                    )
+                return False
+
+        if is_long:
+            asset.max_extension = max(asset.max_extension, float(bar5["high"]))
+            level = asset.confirmation_low
+        else:
+            asset.min_extension = min(asset.min_extension, float(bar5["low"]))
+            level = asset.confirmation_high
+
+        asset.setup_type = SetupType.TYPE_C
+        asset.retest_level_source = "CONT"
+        side = "above" if is_long else "below"
+        trigger_side = "high" if is_long else "low"
+        self.log_callback(
+            f"[{asset.symbol}] CONTINUATION {asset.direction.value}: 5m close "
+            f"${close:.2f} {side} confirmation {trigger_side} ${trigger:.2f} "
+            f"({distance / atr:.2f}x ATR); volatility stop "
+            f"{self.continuation_stop_atr:.2f}x ATR"
+        )
+        return self._execute_entry(
+            asset,
+            fill_price=close,
+            level=level,
+            bar_time=bar_time,
+            atr=atr,
+            retest_bar=bar5,
+            continuation=True,
+        )
+
     def _check_retest_and_entry(
         self,
         asset: AssetState,
@@ -1329,6 +1442,27 @@ class LiveTradingEngine:
             asset.room_gate_warned = False
             return
 
+        # Trend-day fallback: if the completed 5m bar did not touch the retest
+        # level, accept a continuation close beyond the confirmation candle.
+        # A bar that touched the level always goes through the normal retest
+        # rules first, so the retest remains the preferred entry.
+        bar5 = self._last_completed_5m(
+            asset.symbol, bar_ts, include_bar=bar
+        )
+        if bar5 is not None:
+            level = asset.retest_level
+            if asset.direction == TradeDirection.LONG:
+                touched = bar5["low"] <= level + 1e-9
+            else:
+                touched = bar5["high"] >= level - 1e-9
+            if not touched:
+                self._check_continuation_entry(asset, bar5, bar_dt, atr)
+                if asset.state not in (
+                    StrategyState.ARMED_A,
+                    StrategyState.ARMED_B,
+                ):
+                    return
+
         tolerance = max(0.03, 0.15 * atr)
         max_penetration = min(tolerance, PENETRATION_CAP)
         # Type B retests VWAP, which moves during the session. Use the live
@@ -1352,7 +1486,21 @@ class LiveTradingEngine:
             extension_anchor = (
                 asset.confirmation_price if asset.confirmation_price > 0 else level
             )
-            if (asset.max_extension - extension_anchor) >= MAX_EXTENSION_ATR * atr:
+            # When continuation is enabled, give the setup until the next
+            # completed 5m bar before the extension timeout can cancel it.
+            # Otherwise a fast trend can expire the setup on a 1m bar before
+            # the continuation close is ever evaluated.
+            new_5m_ready = (
+                bar5 is not None
+                and asset.confirmation_5m_ts is not None
+                and bar5["timestamp"] > asset.confirmation_5m_ts
+            )
+            defer_extension = self.enable_continuation and not new_5m_ready
+            if (
+                not defer_extension
+                and (asset.max_extension - extension_anchor)
+                >= MAX_EXTENSION_ATR * atr
+            ):
                 self.log_callback(
                     f"[{asset.symbol}] Setup expired: price extended "
                     f"${asset.max_extension - extension_anchor:.2f} beyond "
@@ -1507,6 +1655,7 @@ class LiveTradingEngine:
         bar_time: datetime.datetime,
         atr: float = 0.0,
         retest_bar: Optional[Dict[str, Any]] = None,
+        continuation: bool = False,
     ) -> bool:
         is_long = asset.direction != TradeDirection.SHORT
         if asset.direction is None:
@@ -1516,27 +1665,71 @@ class LiveTradingEngine:
             asset.direction = TradeDirection.LONG if is_long else TradeDirection.SHORT
         pm_range = max(0.50, asset.pmh - asset.pml)
         contract_type = "CALL" if is_long else "PUT"
-        retest_label = (
-            "A_PLUS_CONFLUENCE"
-            if asset.is_confluence_a_plus
-            else (asset.setup_type.value if asset.setup_type else "TYPE_A")
-        )
-        if asset.retest_level_source != "PM":
-            retest_label = f"{retest_label}_{asset.retest_level_source}"
+        if continuation:
+            retest_label = SetupType.TYPE_C.value
+        else:
+            retest_label = (
+                "A_PLUS_CONFLUENCE"
+                if asset.is_confluence_a_plus
+                else (asset.setup_type.value if asset.setup_type else "TYPE_A")
+            )
+            if asset.retest_level_source != "PM":
+                retest_label = f"{retest_label}_{asset.retest_level_source}"
         retest_low = float(retest_bar["low"]) if retest_bar else float(fill_price)
         retest_high = float(retest_bar["high"]) if retest_bar else float(fill_price)
 
-        # Thesis stop: still level -/+ $0.05. It is the rule's invalidation
-        # level, not the dollar risk unit.
+        # Thesis stop: level -/+ $0.05. The continuation setup uses the tighter
+        # of that structural stop and a volatility stop, because a large 5m
+        # signal candle would otherwise put the stop several ATR away and make
+        # every target fail the 1.5R check.
         if is_long:
-            stop_price = round(level - STOP_BUFFER, 2)
+            structural_stop = (
+                round(level - STOP_BUFFER, 2) if level > 0 else None
+            )
+            vol_stop = (
+                round(fill_price - self.continuation_stop_atr * atr, 2)
+                if continuation and atr > 0
+                else None
+            )
+            if continuation and vol_stop is not None:
+                stop_price = max(
+                    [stop for stop in (structural_stop, vol_stop) if stop is not None]
+                )
+                if stop_price >= fill_price:
+                    stop_price = vol_stop
+            else:
+                stop_price = structural_stop if structural_stop is not None else vol_stop
+            if stop_price is None or stop_price >= fill_price:
+                stop_price = round(fill_price - max(0.5 * atr, 0.20), 2)
             target_t1 = max(asset.max_extension, fill_price)
+            if continuation:
+                target_t1 = asset.max_extension + 0.5 * pm_range
         else:
-            stop_price = round(level + STOP_BUFFER, 2)
+            structural_stop = (
+                round(level + STOP_BUFFER, 2) if level > 0 else None
+            )
+            vol_stop = (
+                round(fill_price + self.continuation_stop_atr * atr, 2)
+                if continuation and atr > 0
+                else None
+            )
+            if continuation and vol_stop is not None:
+                stop_price = min(
+                    [stop for stop in (structural_stop, vol_stop) if stop is not None]
+                )
+                if stop_price <= fill_price:
+                    stop_price = vol_stop
+            else:
+                stop_price = structural_stop if structural_stop is not None else vol_stop
+            if stop_price is None or stop_price <= fill_price:
+                stop_price = round(fill_price + max(0.5 * atr, 0.20), 2)
             target_t1 = min(
                 asset.min_extension if asset.min_extension > 0 else fill_price,
                 fill_price,
             )
+            if continuation:
+                base = asset.min_extension if asset.min_extension > 0 else fill_price
+                target_t1 = base - 0.5 * pm_range
 
         # Real risk unit. It is always at least 0.25 beyond the thesis stop so
         # the 5m-close / wick rules remain the primary exit; the hard stop is
@@ -1552,6 +1745,18 @@ class LiveTradingEngine:
             if is_long
             else round(fill_price + risk_points, 2)
         )
+
+        # Continuation entries start near the HOD/LOD, so the measured
+        # HOD + 0.5 x premarket-range target can be closer than 1.5R. Keep the
+        # measured target when it already pays, otherwise extend T1 to the
+        # minimum 1.5R distance. This is a target extension, not a looser
+        # retest or stop rule.
+        if continuation and self.min_t1_r > 0:
+            min_t1_distance = self.min_t1_r * risk_points
+            if is_long:
+                target_t1 = max(target_t1, fill_price + min_t1_distance)
+            else:
+                target_t1 = min(target_t1, fill_price - min_t1_distance)
 
         # T1 must pay for the risk. If the session HOD/LOD is closer than
         # min_t1_r x R, the trade has no positive geometry; skip it.
@@ -1578,7 +1783,21 @@ class LiveTradingEngine:
             t2_distance = min(t2_distance, self.t2_max_r * risk_points)
         target_t2 = fill_price + (t2_distance if is_long else -t2_distance)
 
-        if is_long:
+        if continuation and is_long:
+            entry_reason = (
+                f"Confirmed {retest_label} LONG continuation: 5m close "
+                f"${fill_price:.2f} held above confirmation high "
+                f"${asset.confirmation_high:.2f} (structural stop ${level:.2f}, "
+                f"volatility stop {self.continuation_stop_atr:.2f}x ATR)"
+            )
+        elif continuation:
+            entry_reason = (
+                f"Confirmed {retest_label} SHORT continuation: 5m close "
+                f"${fill_price:.2f} held below confirmation low "
+                f"${asset.confirmation_low:.2f} (structural stop ${level:.2f}, "
+                f"volatility stop {self.continuation_stop_atr:.2f}x ATR)"
+            )
+        elif is_long:
             entry_reason = (
                 f"Confirmed {retest_label} LONG breakout retest holding above ${level:.2f} "
                 f"(confirmation at ${asset.confirmation_price:.2f}, retest candle "
