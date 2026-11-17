@@ -26,13 +26,14 @@ from src.execution.trade_logger import TradeLogger
 from src.strategy.state_machine import StrategyState, SetupType, TradeDirection
 
 
-def make_engine(tmp_path, messages=None):
+def make_engine(tmp_path, messages=None, **kwargs):
     msgs = messages if messages is not None else []
     engine = LiveTradingEngine(
         symbols=["QQQ"],
         dry_run=True,
         contracts=2,
         log_callback=msgs.append,
+        **kwargs,
     )
     engine.trade_logger = TradeLogger(log_dir=str(tmp_path))
     return engine, msgs
@@ -182,6 +183,166 @@ def test_t1_trims_on_bar_high_not_close(tmp_path):
     assert asset.contracts_open == 1
     assert asset.banked_trim_pnl != 0.0
     assert asset.stop_price == pytest.approx(100.0)
+
+
+def test_t2_trail_rides_momentum_then_exits_on_retrace(tmp_path):
+    """T2 becomes a trailing take-profit when the target bar keeps closing
+    beyond it. The stop locks T2 and then trails the best print until the
+    first 1-minute close back through the trail."""
+    engine, messages = make_engine(
+        tmp_path,
+        enable_t2_trail=True,
+        t2_trail_atr=0.5,
+    )
+    asset = position(engine, long=True)
+    asset.t1_hit = True
+    asset.contracts_open = 1
+    asset.stop_price = 100.0
+    asset.target_t2 = 102.0
+
+    # T2 tags and closes beyond: activate the trailing take-profit.
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:50:00", 101.8, 102.4, 101.7, 102.3),
+        vwap=100.0,
+        ema9=101.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IN_POSITION
+    assert asset.t2_trail_active is True
+    # T2 is the floor; best 102.40 - 0.50 ATR = 101.90 is below it.
+    assert asset.stop_price == pytest.approx(102.0)
+    assert any("trailing take-profit ON" in m for m in messages)
+
+    # A new high pulls the trail up: 103.00 - 0.50 = 102.50.
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:51:00", 102.3, 103.0, 102.2, 102.9),
+        vwap=100.0,
+        ema9=101.5,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IN_POSITION
+    assert asset.stop_price == pytest.approx(102.5)
+
+    # A close back through the trail exits at the trailing take-profit.
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:52:00", 102.9, 102.9, 102.2, 102.3),
+        vwap=100.0,
+        ema9=101.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IDLE
+    assert engine.trade_log[-1]["reason"] == "T2_TRAIL_STOP"
+
+
+def test_t2_trail_handles_single_contract_without_t1_trim(tmp_path):
+    """One contract cannot be split at T1, but it must still trail after T2."""
+    engine, messages = make_engine(tmp_path, enable_t2_trail=True)
+    asset = position(engine, long=True)
+    asset.contracts_open = 1
+    asset.stop_price = 99.95
+    asset.hard_stop_price = 0.0
+
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:50:00", 100.9, 102.5, 100.8, 102.4),
+        vwap=100.0,
+        ema9=101.0,
+        atr=1.0,
+    )
+    assert any("only 1 contract open" in m for m in messages)
+    assert asset.state == StrategyState.IN_POSITION
+    assert asset.t1_hit is True
+    assert asset.contracts_open == 1
+    assert asset.t2_trail_active is True
+    assert asset.stop_price >= asset.target_t2
+
+
+def test_t2_trail_requires_a_close_beyond_the_target(tmp_path):
+    """A wick through T2 that closes back inside still exits at T2."""
+    engine, messages = make_engine(tmp_path, enable_t2_trail=True)
+    asset = position(engine, long=True)
+    asset.t1_hit = True
+    asset.contracts_open = 1
+    asset.stop_price = 100.0
+    asset.target_t2 = 102.0
+
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:50:00", 101.8, 102.3, 101.5, 101.8),
+        vwap=100.0,
+        ema9=101.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IDLE
+    assert engine.trade_log[-1]["reason"] == "T2_TARGET_HIT"
+
+
+def test_t2_trail_flag_off_preserves_the_immediate_t2_exit(tmp_path):
+    engine, _ = make_engine(tmp_path)
+    asset = position(engine, long=True)
+    asset.t1_hit = True
+    asset.contracts_open = 1
+    asset.stop_price = 100.0
+    asset.target_t2 = 102.0
+
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:50:00", 101.8, 102.5, 101.7, 102.4),
+        vwap=100.0,
+        ema9=101.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IDLE
+    assert engine.trade_log[-1]["reason"] == "T2_TARGET_HIT"
+
+
+def test_t2_trail_works_on_the_short_side(tmp_path):
+    engine, _ = make_engine(
+        tmp_path,
+        enable_t2_trail=True,
+        t2_trail_atr=0.5,
+    )
+    asset = position(engine, long=False)
+    asset.t1_hit = True
+    asset.contracts_open = 1
+    asset.stop_price = 100.0
+    asset.target_t2 = 98.0
+
+    # T2 tags and closes below: activate; T2 is the profit floor.
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:50:00", 98.2, 98.3, 97.7, 97.8),
+        vwap=100.0,
+        ema9=99.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IN_POSITION
+    assert asset.t2_trail_active is True
+    assert asset.stop_price == pytest.approx(98.0)
+
+    # A new low pulls the trail down: 97.00 + 0.50 = 97.50.
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:51:00", 97.8, 97.9, 97.0, 97.1),
+        vwap=100.0,
+        ema9=98.5,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IN_POSITION
+    assert asset.stop_price == pytest.approx(97.5)
+
+    engine._manage_position(
+        asset,
+        bar("2026-10-22T09:52:00", 97.1, 97.8, 97.0, 97.6),
+        vwap=100.0,
+        ema9=98.0,
+        atr=1.0,
+    )
+    assert asset.state == StrategyState.IDLE
+    assert engine.trade_log[-1]["reason"] == "T2_TRAIL_STOP"
 
 
 def test_wick_through_stop_holds_but_five_min_close_exits(tmp_path):

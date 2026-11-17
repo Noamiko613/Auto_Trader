@@ -52,6 +52,9 @@ class PremarketRetestStrategy(bt.Strategy):
         ('enable_continuation', False),  # Trend-day fallback: 5m close beyond the signal candle
         ('max_continuation_entry_atr', 1.0), # Max chase beyond the signal candle
         ('continuation_stop_atr', 1.0),  # Volatility stop for continuation entries
+        ('enable_t2_trail', True),       # Trail after T2 instead of exiting into a trend
+        ('t2_trail_atr', 0.5),           # Trailing take-profit distance from the best print
+        ('t2_trail_momentum_atr', 0.0),  # T2 bar must close beyond the target by this ATR
         ('max_hold_minutes', 0),         # 0 = disabled (the spec has no 30-min exit)
         ('require_confluence_for_type_a', False), # If True, only take Type A if VWAP aligns (A+ Confluence)
         ('entry_window_start', datetime.time(9, 45)),
@@ -108,6 +111,8 @@ class PremarketRetestStrategy(bt.Strategy):
         self.t1_hit = False
         self.target_hod_lod = 0.0
         self.target_t2 = 0.0
+        self.t2_trail_active = False
+        self.t2_trail_best = 0.0
         self.stop_price = 0.0
         self.initial_stop_price = 0.0
         self.initial_risk_points = 0.0
@@ -175,6 +180,58 @@ class PremarketRetestStrategy(bt.Strategy):
         if hasattr(self.data1m, 'atr5m') and len(self.data1m.atr5m) > 0 and self.data1m.atr5m[0] > 0:
             return float(self.data1m.atr5m[0])
         return 0.50
+
+    def _t2_trail_momentum(self, price, atr, is_long):
+        """True when the T2 print is a continuation, not just a wick."""
+        buffer = self.p.t2_trail_momentum_atr * atr
+        if is_long:
+            return price >= self.target_t2 + buffer - 1e-9
+        return price <= self.target_t2 - buffer + 1e-9
+
+    def _activate_t2_trail(self, bar_high, bar_low, atr, is_long):
+        """Turn a hit T2 into a trailing take-profit floored at T2."""
+        self.t2_trail_active = True
+        if is_long:
+            self.t2_trail_best = max(bar_high, self.target_t2)
+            trail = max(
+                self.target_t2,
+                self.t2_trail_best - self.p.t2_trail_atr * atr,
+            )
+            self.stop_price = max(self.stop_price, trail)
+            best = self.t2_trail_best
+        else:
+            self.t2_trail_best = min(bar_low, self.target_t2)
+            trail = min(
+                self.target_t2,
+                self.t2_trail_best + self.p.t2_trail_atr * atr,
+            )
+            self.stop_price = min(self.stop_price, trail)
+            best = self.t2_trail_best
+        self.log(
+            f"T2 HIT at {self.target_t2:.2f} with momentum; trailing take-profit ON "
+            f"(best {best:.2f}, stop {self.stop_price:.2f}, "
+            f"trail {self.p.t2_trail_atr:.2f} ATR)"
+        )
+
+    def _update_t2_trail(self, bar_high, bar_low, atr, is_long):
+        if is_long:
+            self.t2_trail_best = max(self.t2_trail_best, bar_high)
+            trail = max(
+                self.target_t2,
+                self.t2_trail_best - self.p.t2_trail_atr * atr,
+            )
+            if trail > self.stop_price + 1e-9:
+                self.log(f"T2 TRAIL: stop {self.stop_price:.2f} -> {trail:.2f}")
+                self.stop_price = trail
+        else:
+            self.t2_trail_best = min(self.t2_trail_best, bar_low)
+            trail = min(
+                self.target_t2,
+                self.t2_trail_best + self.p.t2_trail_atr * atr,
+            )
+            if trail < self.stop_price - 1e-9:
+                self.log(f"T2 TRAIL: stop {self.stop_price:.2f} -> {trail:.2f}")
+                self.stop_price = trail
 
     def next(self):
         current_dt = self.data1m.datetime.datetime(0)
@@ -801,6 +858,8 @@ class PremarketRetestStrategy(bt.Strategy):
         self.trimmed_contracts = 0
         self.trim_pnl_banked = 0.0
         self.trim_time = None
+        self.t2_trail_active = False
+        self.t2_trail_best = 0.0
         self.stop_price = round(stop_price, 2)
         self.initial_stop_price = self.stop_price
         self.initial_risk_points = round(risk_points, 2)
@@ -914,7 +973,14 @@ class PremarketRetestStrategy(bt.Strategy):
             else:
                 if current_price < self.stop_price:
                     self.log(f"RUNNER STOP: price {current_price:.2f} under trail {self.stop_price:.2f}")
-                    self._exit_trade(reason="TRAIL_STOP", exit_price=current_price)
+                    self._exit_trade(
+                        reason=(
+                            "T2_TRAIL_STOP"
+                            if self.t2_trail_active
+                            else "TRAIL_STOP"
+                        ),
+                        exit_price=current_price,
+                    )
                     return
 
             # 1. Take Profit 1: trim the configured fraction on the first print of the HOD.
@@ -942,14 +1008,23 @@ class PremarketRetestStrategy(bt.Strategy):
                     )
                 self.stop_price = self.entry_price  # Move to breakeven
 
-            # 2. Take Profit 2: close the runner on the extension target.
-            if self.t1_hit and bar_high >= self.target_t2:
-                self.log(f"T2 TARGET HIT at {self.target_t2:.2f}! Closing remainder.")
-                self._exit_trade(reason="T2_TARGET_HIT", exit_price=self.target_t2)
+            # 2. Take Profit 2: close the runner on the extension target. If
+            # the T2 bar closes beyond the target, momentum is still with the
+            # trade and the target becomes a trailing take-profit instead.
+            if self.t1_hit and self.t2_trail_active:
+                self._update_t2_trail(bar_high, bar_low, atr, is_long=True)
+            elif self.t1_hit and bar_high >= self.target_t2:
+                if self.p.enable_t2_trail and self._t2_trail_momentum(
+                    current_price, atr, is_long=True
+                ):
+                    self._activate_t2_trail(bar_high, bar_low, atr, is_long=True)
+                else:
+                    self.log(f"T2 TARGET HIT at {self.target_t2:.2f}! Closing remainder.")
+                    self._exit_trade(reason="T2_TARGET_HIT", exit_price=self.target_t2)
                 return
 
             # 3. Runner trailing: under the prior 5-min low, never below breakeven.
-            if self.t1_hit:
+            if self.t1_hit and not self.t2_trail_active:
                 trail_level = max(self.data5m.low[0] - 0.03, self.entry_price)
                 if trail_level > self.stop_price:
                     self.stop_price = trail_level
@@ -982,7 +1057,14 @@ class PremarketRetestStrategy(bt.Strategy):
             else:
                 if current_price > self.stop_price:
                     self.log(f"RUNNER STOP: price {current_price:.2f} over trail {self.stop_price:.2f}")
-                    self._exit_trade(reason="TRAIL_STOP", exit_price=current_price)
+                    self._exit_trade(
+                        reason=(
+                            "T2_TRAIL_STOP"
+                            if self.t2_trail_active
+                            else "TRAIL_STOP"
+                        ),
+                        exit_price=current_price,
+                    )
                     return
 
             if not self.t1_hit and bar_low <= self.target_hod_lod:
@@ -1009,12 +1091,19 @@ class PremarketRetestStrategy(bt.Strategy):
                     )
                 self.stop_price = self.entry_price
 
-            if self.t1_hit and bar_low <= self.target_t2:
-                self.log(f"T2 TARGET HIT at {self.target_t2:.2f}! Closing remainder.")
-                self._exit_trade(reason="T2_TARGET_HIT", exit_price=self.target_t2)
+            if self.t1_hit and self.t2_trail_active:
+                self._update_t2_trail(bar_high, bar_low, atr, is_long=False)
+            elif self.t1_hit and bar_low <= self.target_t2:
+                if self.p.enable_t2_trail and self._t2_trail_momentum(
+                    current_price, atr, is_long=False
+                ):
+                    self._activate_t2_trail(bar_high, bar_low, atr, is_long=False)
+                else:
+                    self.log(f"T2 TARGET HIT at {self.target_t2:.2f}! Closing remainder.")
+                    self._exit_trade(reason="T2_TARGET_HIT", exit_price=self.target_t2)
                 return
 
-            if self.t1_hit:
+            if self.t1_hit and not self.t2_trail_active:
                 trail_level = min(self.data5m.high[0] + 0.03, self.entry_price)
                 if trail_level < self.stop_price:
                     self.stop_price = trail_level

@@ -157,6 +157,8 @@ class AssetState:
     t1_hit: bool = False
     target_hod_lod: float = 0.0
     target_t2: float = 0.0
+    t2_trail_active: bool = False
+    t2_trail_best: float = 0.0
     stop_price: float = 0.0
     initial_stop_price: float = 0.0
     initial_risk_points: float = 0.0
@@ -214,6 +216,9 @@ class LiveTradingEngine:
         enable_continuation: bool = False,
         max_continuation_entry_atr: float = 1.0,
         continuation_stop_atr: float = 1.0,
+        enable_t2_trail: bool = False,
+        t2_trail_atr: float = 0.5,
+        t2_trail_momentum_atr: float = 0.0,
         max_option_spread: float = 0.15,
         max_option_spread_pct: float = 0.0075,
         min_option_open_interest: int = 100,
@@ -247,6 +252,9 @@ class LiveTradingEngine:
         self.enable_continuation = bool(enable_continuation)
         self.max_continuation_entry_atr = max(0.0, float(max_continuation_entry_atr))
         self.continuation_stop_atr = max(0.1, float(continuation_stop_atr))
+        self.enable_t2_trail = bool(enable_t2_trail)
+        self.t2_trail_atr = max(0.05, float(t2_trail_atr))
+        self.t2_trail_momentum_atr = max(0.0, float(t2_trail_momentum_atr))
         self.max_option_spread = float(max_option_spread)
         self.max_option_spread_pct = float(max_option_spread_pct)
         self.min_option_open_interest = int(min_option_open_interest)
@@ -2068,7 +2076,14 @@ class LiveTradingEngine:
                 # 3. Runner stop uses the 1-minute close for tighter protection.
                 if current_price < asset.stop_price:
                     self._exit_trade(
-                        asset, current_price, reason="TRAIL_STOP", bar_time=bar_time
+                        asset,
+                        current_price,
+                        reason=(
+                            "T2_TRAIL_STOP"
+                            if asset.t2_trail_active
+                            else "TRAIL_STOP"
+                        ),
+                        bar_time=bar_time,
                     )
                     return
 
@@ -2080,15 +2095,23 @@ class LiveTradingEngine:
                 if asset.state != StrategyState.IN_POSITION:
                     return
 
-            # 5. T2: close the runner on the LOD/HOD extension.
-            if asset.t1_hit and bar_high >= asset.target_t2:
-                self._exit_trade(
-                    asset, asset.target_t2, reason="T2_TARGET_HIT", bar_time=bar_time
-                )
+            # 5. T2: close the runner on the LOD/HOD extension. When momentum
+            # is still with the trade after T2 prints, convert the target into
+            # a trailing take-profit instead of exiting into a trend.
+            if asset.t1_hit and asset.t2_trail_active:
+                self._update_t2_trail(asset, bar, atr, bar_time, is_long=True)
+            elif asset.t1_hit and bar_high >= asset.target_t2:
+                if self.enable_t2_trail and self._t2_trail_momentum(asset, bar, atr):
+                    self._activate_t2_trail(asset, bar, atr, bar_time, is_long=True)
+                else:
+                    self._exit_trade(
+                        asset, asset.target_t2, reason="T2_TARGET_HIT", bar_time=bar_time
+                    )
                 return
 
-            # 6. Trail the runner under the prior completed 5-minute low.
-            if asset.t1_hit:
+            # 6. Trail the runner under the prior completed 5-minute low. The
+            # T2 ATR trail replaces this once the trailing take-profit is live.
+            if asset.t1_hit and not asset.t2_trail_active:
                 self._update_trail(asset, bar5, ema9, bar_time, is_long=True)
 
         elif asset.direction == TradeDirection.SHORT:
@@ -2125,7 +2148,14 @@ class LiveTradingEngine:
             else:
                 if current_price > asset.stop_price:
                     self._exit_trade(
-                        asset, current_price, reason="TRAIL_STOP", bar_time=bar_time
+                        asset,
+                        current_price,
+                        reason=(
+                            "T2_TRAIL_STOP"
+                            if asset.t2_trail_active
+                            else "TRAIL_STOP"
+                        ),
+                        bar_time=bar_time,
                     )
                     return
 
@@ -2136,13 +2166,18 @@ class LiveTradingEngine:
                 if asset.state != StrategyState.IN_POSITION:
                     return
 
-            if asset.t1_hit and bar_low <= asset.target_t2:
-                self._exit_trade(
-                    asset, asset.target_t2, reason="T2_TARGET_HIT", bar_time=bar_time
-                )
+            if asset.t1_hit and asset.t2_trail_active:
+                self._update_t2_trail(asset, bar, atr, bar_time, is_long=False)
+            elif asset.t1_hit and bar_low <= asset.target_t2:
+                if self.enable_t2_trail and self._t2_trail_momentum(asset, bar, atr):
+                    self._activate_t2_trail(asset, bar, atr, bar_time, is_long=False)
+                else:
+                    self._exit_trade(
+                        asset, asset.target_t2, reason="T2_TARGET_HIT", bar_time=bar_time
+                    )
                 return
 
-            if asset.t1_hit:
+            if asset.t1_hit and not asset.t2_trail_active:
                 self._update_trail(asset, bar5, ema9, bar_time, is_long=False)
 
     def _log_stop_held(
@@ -2264,6 +2299,120 @@ class LiveTradingEngine:
             f"({trim_qty}x) @ ${trigger_price:.2f} "
             f"(PnL: ${trim_pnl:+,.2f}). Stop -> Breakeven ${asset.entry_underlying_price:.2f}"
         )
+
+    def _t2_trail_momentum(
+        self, asset: AssetState, bar: Dict[str, Any], atr: float
+    ) -> bool:
+        """True when the T2 print is a continuation, not just a wick.
+
+        The target only becomes a trailing take-profit when the same 1-minute
+        bar closes at or beyond T2. A bar that merely pokes through T2 and
+        closes back inside still exits at the original target.
+        """
+        buffer = self.t2_trail_momentum_atr * atr
+        if asset.direction == TradeDirection.LONG:
+            return bar["close"] >= asset.target_t2 + buffer - 1e-9
+        return bar["close"] <= asset.target_t2 - buffer + 1e-9
+
+    def _activate_t2_trail(
+        self,
+        asset: AssetState,
+        bar: Dict[str, Any],
+        atr: float,
+        bar_time: datetime.datetime,
+        is_long: bool,
+    ):
+        """Convert a hit T2 into a trailing take-profit.
+
+        The stop is never worse than T2, so the trade cannot give back the
+        target profit it already earned. From there it trails the best print
+        since T2 by ``t2_trail_atr`` ATR and exits on the first 1-minute close
+        back through that trail.
+        """
+        asset.t2_trail_active = True
+        old_stop = asset.stop_price
+        if is_long:
+            asset.t2_trail_best = max(bar["high"], asset.target_t2)
+            trail = max(
+                asset.target_t2,
+                asset.t2_trail_best - self.t2_trail_atr * atr,
+            )
+            asset.stop_price = round(max(asset.stop_price, trail), 2)
+            best = asset.t2_trail_best
+        else:
+            asset.t2_trail_best = min(bar["low"], asset.target_t2)
+            trail = min(
+                asset.target_t2,
+                asset.t2_trail_best + self.t2_trail_atr * atr,
+            )
+            asset.stop_price = round(min(asset.stop_price, trail), 2)
+            best = asset.t2_trail_best
+
+        msg = (
+            f"[{asset.symbol}] T2 HIT at ${asset.target_t2:.2f} with momentum "
+            f"still with the trade; trailing take-profit ON "
+            f"(best ${best:.2f}, stop ${asset.stop_price:.2f}, "
+            f"trail {self.t2_trail_atr:.2f} ATR)"
+        )
+        self.log_callback(msg)
+        if asset.trade_id:
+            self.trade_logger.record_event(
+                trade_id=asset.trade_id,
+                timestamp=bar_time,
+                event_type="T2_TRAIL_STOP",
+                description=msg,
+                underlying_price=asset.stop_price,
+                details={
+                    "old_stop": old_stop,
+                    "new_stop": asset.stop_price,
+                    "t2_target": asset.target_t2,
+                    "best_price": best,
+                    "trail_atr": self.t2_trail_atr,
+                },
+            )
+
+    def _update_t2_trail(
+        self,
+        asset: AssetState,
+        bar: Dict[str, Any],
+        atr: float,
+        bar_time: datetime.datetime,
+        is_long: bool,
+    ):
+        old_stop = asset.stop_price
+        if is_long:
+            asset.t2_trail_best = max(asset.t2_trail_best, bar["high"])
+            trail = max(
+                asset.target_t2,
+                asset.t2_trail_best - self.t2_trail_atr * atr,
+            )
+            if trail <= asset.stop_price + 1e-9:
+                return
+            asset.stop_price = round(trail, 2)
+            detail = f"best high ${asset.t2_trail_best:.2f}"
+        else:
+            asset.t2_trail_best = min(asset.t2_trail_best, bar["low"])
+            trail = min(
+                asset.target_t2,
+                asset.t2_trail_best + self.t2_trail_atr * atr,
+            )
+            if trail >= asset.stop_price - 1e-9:
+                return
+            asset.stop_price = round(trail, 2)
+            detail = f"best low ${asset.t2_trail_best:.2f}"
+
+        if asset.trade_id:
+            self.trade_logger.record_event(
+                trade_id=asset.trade_id,
+                timestamp=bar_time,
+                event_type="T2_TRAIL_STOP",
+                description=(
+                    f"T2 trailing take-profit moved from ${old_stop:.2f} to "
+                    f"${asset.stop_price:.2f} ({detail})"
+                ),
+                underlying_price=asset.stop_price,
+                details={"old_stop": old_stop, "new_stop": asset.stop_price},
+            )
 
     def _update_trail(
         self,
@@ -2480,6 +2629,11 @@ class LiveTradingEngine:
                 f"Runner target reached at ${asset.target_t2:.2f} "
                 f"(2-3R clamp of the 0.5x premarket-range extension)"
             )
+        if reason == "T2_TRAIL_STOP":
+            return (
+                f"Trailing take-profit after T2 (${asset.target_t2:.2f}) "
+                f"exited at the trailing stop ${asset.stop_price:.2f}"
+            )
         if reason == "STOP_LOSS":
             return (
                 f"First completed 5-minute close through the initial stop "
@@ -2528,6 +2682,8 @@ class LiveTradingEngine:
         asset.mae_option_price = 0.0
         asset.target_hod_lod = 0.0
         asset.target_t2 = 0.0
+        asset.t2_trail_active = False
+        asset.t2_trail_best = 0.0
         asset.banked_trim_pnl = 0.0
         asset.runner_pnl_banked = 0.0
         asset.runner_qty_exited = 0

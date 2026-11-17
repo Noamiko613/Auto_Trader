@@ -30,7 +30,7 @@ def format_dollar_pnl(val: float) -> str:
 @dataclass
 class TradeEvent:
     timestamp: str
-    event_type: str  # ENTRY, TRIM, TRAIL_STOP, EXIT, NOTE
+    event_type: str  # ENTRY, TRIM, TRAIL_STOP, T2_TRAIL_STOP, EXIT, NOTE
     description: str
     underlying_price: float
     option_price: float

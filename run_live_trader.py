@@ -304,6 +304,9 @@ def run_trader(
     enable_continuation: bool = True,
     max_continuation_entry_atr: float = 1.0,
     continuation_stop_atr: float = 1.0,
+    enable_t2_trail: bool = True,
+    t2_trail_atr: float = 0.5,
+    t2_trail_momentum_atr: float = 0.0,
     max_option_spread: float = 0.15,
     max_option_spread_pct: float = 0.0075,
     min_option_open_interest: int = 100,
@@ -355,6 +358,7 @@ def run_trader(
     print(f"Filters:       Gap max {max_gap_pct*100:.1f}% | RelVol {min_relative_volume:.1f}x | Rejection candle {require_rejection_candle} | Index trend {require_index_trend}")
     print(f"Near retest:   {'ON' if enable_near_retest else 'OFF'} (trigger {near_retest_trigger_atr:.1f} ATR)")
     print(f"Continuation:  {'ON' if enable_continuation else 'OFF'} (max chase {max_continuation_entry_atr:.1f} ATR, stop {continuation_stop_atr:.1f} ATR)")
+    print(f"T2 trailing TP:{' ON' if enable_t2_trail else ' OFF'} (trail {t2_trail_atr:.2f} ATR, momentum {t2_trail_momentum_atr:.2f} ATR)")
     print(f"Option Costs:  max spread ${max_option_spread:.2f} / {max_option_spread_pct*100:.2f}% | min OI {min_option_open_interest}")
     print(f"Log Output:    {log_file}")
     print(f"Trade Journal: logs/trade_log.txt (JSON: logs/trades.json)")
@@ -375,6 +379,8 @@ def run_trader(
         f"near_retest={enable_near_retest} near_trigger_atr={near_retest_trigger_atr} "
         f"continuation={enable_continuation} cont_chase_atr={max_continuation_entry_atr} "
         f"cont_stop_atr={continuation_stop_atr} "
+        f"t2_trail={enable_t2_trail} t2_trail_atr={t2_trail_atr} "
+        f"t2_trail_momentum_atr={t2_trail_momentum_atr} "
         f"max_spread={max_option_spread}/{max_option_spread_pct} "
         f"min_oi={min_option_open_interest}"
     )
@@ -428,6 +434,9 @@ def run_trader(
         enable_continuation=enable_continuation,
         max_continuation_entry_atr=max_continuation_entry_atr,
         continuation_stop_atr=continuation_stop_atr,
+        enable_t2_trail=enable_t2_trail,
+        t2_trail_atr=t2_trail_atr,
+        t2_trail_momentum_atr=t2_trail_momentum_atr,
         max_option_spread=max_option_spread,
         max_option_spread_pct=max_option_spread_pct,
         min_option_open_interest=min_option_open_interest,
@@ -554,6 +563,9 @@ if __name__ == "__main__":
     parser.add_argument("--no-continuation", dest="enable_continuation", action="store_false", default=True, help="Disable the trend-day continuation entry")
     parser.add_argument("--max-continuation-entry-atr", type=float, default=1.0, help="Max distance beyond the confirmation high/low for a continuation entry, in ATR (default: 1.0)")
     parser.add_argument("--continuation-stop-atr", type=float, default=1.0, help="Volatility stop for continuation entries, in ATR (default: 1.0)")
+    parser.add_argument("--no-t2-trail", dest="enable_t2_trail", action="store_false", default=True, help="Disable the trailing take-profit after T2 is hit with momentum")
+    parser.add_argument("--t2-trail-atr", type=float, default=0.5, help="Trailing take-profit distance from the best print after T2, in ATR (default: 0.5)")
+    parser.add_argument("--t2-trail-momentum-atr", type=float, default=0.0, help="Require the T2 bar close to exceed the target by this many ATR before trailing (default: 0.0)")
     parser.add_argument("--max-option-spread", type=float, default=0.15, help="Max absolute option bid/ask spread in dollars (default: 0.15)")
     parser.add_argument("--max-option-spread-pct", type=float, default=0.0075, help="Max option spread as a fraction of mid (default: 0.0075 = 0.75%%)")
     parser.add_argument("--min-option-oi", type=int, default=100, help="Minimum option open interest (default: 100)")
@@ -593,6 +605,9 @@ if __name__ == "__main__":
         enable_continuation=args.enable_continuation,
         max_continuation_entry_atr=args.max_continuation_entry_atr,
         continuation_stop_atr=args.continuation_stop_atr,
+        enable_t2_trail=args.enable_t2_trail,
+        t2_trail_atr=args.t2_trail_atr,
+        t2_trail_momentum_atr=args.t2_trail_momentum_atr,
         max_option_spread=args.max_option_spread,
         max_option_spread_pct=args.max_option_spread_pct,
         min_option_open_interest=args.min_option_oi,
