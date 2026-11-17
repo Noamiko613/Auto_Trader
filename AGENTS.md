@@ -68,6 +68,14 @@ Do not regress these without an explicit user decision:
   primary trail.
 - **T2** closes the runner at the HOD/LOD plus `0.5 × premarket range`
   (the "1.5× range extension" from the level), clamped into a `2R–3R` band.
+- **T2 trailing take-profit** (live launcher and backtest ON; engine default
+  OFF for unit tests): when the bar that first prints T2 also closes at or
+  beyond T2 (plus an optional `t2_trail_momentum_atr` buffer), do not exit at
+  T2. Raise the stop to at least T2 and trail the best print since T2 by
+  `t2_trail_atr` ATR (default 0.5). Exit `T2_TRAIL_STOP` on the first
+  1-minute close back through the trail. A wick-only T2 print still exits at
+  `T2_TARGET_HIT`, and the one-contract case (no T1 trim) also trails.
+  `--no-t2-trail`, `--t2-trail-atr`, and `--t2-trail-momentum-atr` expose it.
 - **No 30-minute forced exit.** Hold to the 15:30 ET flatten.
 - **Entry window** is 09:45–11:00 ET in the live daemon (09:35 remains the
   engine default for tests), evaluated on the bar's *end* time.
@@ -116,7 +124,7 @@ Do not regress these without an explicit user decision:
 .venv\Scripts\python.exe -m py_compile run_live_trader.py src/execution/live_engine.py src/execution/alpaca_executor.py src/execution/trade_logger.py src/strategy/premarket_retest.py
 ```
 
-Expected: all tests pass (45 as of `b6cc70c`).
+Expected: all tests pass (50 as of `a2e3052`).
 
 Known pre-existing issue: running bare `pytest -q` from the repo root also
 collects `test_optimized_portfolio.py`, which needs
@@ -127,7 +135,7 @@ Use `pytest tests -q` unless the data is present.
 
 - Branch: `feature/profitability-fixes`
 - Latest execution/status commit:
-  `b6cc70c feat(engine): add trend-day continuation entry with farther targets`
+  `a2e3052 feat(engine): trail T2 when momentum continues`
 - The Nov 2-3 zero-trade run exposed a stale-ATR bug: the daemon had seeded
   `atr_history` from Oct 29 at startup and never refreshed it at a daily reset.
   That collapsed the `1.2 × ATR` extension/room/retest thresholds, so 29 armed
@@ -208,9 +216,9 @@ Use `pytest tests -q` unless the data is present.
   exited near breakeven as a small win. SPY did not take the continuation
   because its 5m bar touched the near retest level, so the retest path kept
   priority.
-- Test suite is 45 passing tests after the ATR, relative-volume, extension,
-  entry-window, deep-penetration, trend-log-order, near-retest, and
-  continuation regression tests; `py_compile` is clean.
+- Test suite is 50 passing tests after the ATR, relative-volume, extension,
+  entry-window, deep-penetration, trend-log-order, near-retest, continuation,
+  and T2-trailing regression tests; `py_compile` is clean.
 - Every daemon start writes a `STARTUP code=<git> ...` line to
   `logs/live_trader.log` with the checked-out commit and the active risk,
   target, filter, and option-cost settings. After any deploy, confirm that line
@@ -234,7 +242,8 @@ Use `pytest tests -q` unless the data is present.
   `risk_budget=200`, `max_contracts=3`, `entry_start=09:45`, `min_t1_r=1.5`,
   trim `1/3`, T2 `2R-3R`, relative volume `1.0x`, extreme-gap cap `3.0%`,
   rejection candle on, index trend on, near-retest on (`1.5 × ATR` trigger),
-  continuation on (`1.0 × ATR` max chase, `1.0 × ATR` stop),
+  continuation on (`1.0 × ATR` max chase, `1.0 × ATR` stop), T2 trailing
+  take-profit on (`0.5 × ATR` trail, `0.0 × ATR` momentum buffer),
   option spread caps `$0.15` / `0.75%`, min OI `100`. All are CLI flags;
   engine defaults keep the older behavior for unit tests.
 - Opportunity filters and execution rules are deliberately separate. The gap
@@ -249,6 +258,13 @@ Use `pytest tests -q` unless the data is present.
   keep it. The oct-21 trades had $0.38–$0.98 of room and would not have been
   blocked; a shallow synthetic breakout was the only case it rejected. It now
   logs `WAITING for room:` once per setup instead of silently doing nothing.
+- Nov 17 QQQ was a `TYPE_C` short: entry `$654.95`, T1 `$651.56`, T2
+  `$650.43`. T1 hit with one contract open, so no trim was possible; T2 hit
+  and the runner closed at `$650.43` while the underlying kept falling (MFE
+  `5.09` points). This trade motivated the T2 trailing take-profit. Unit tests
+  cover the long, short, one-contract, wick-only-T2, and flag-off paths. The
+  daemon started Nov 11 is still running the old code; the new behavior does
+  not go live until the next approved restart.
 - Next validation step: paper-trade one session with `--symbols QQQ SPY` to
   measure fill quality, partial fills, spread/OI filter behavior, restart
   reconciliation, and realized R-multiples. The 10-trade sample was too small
