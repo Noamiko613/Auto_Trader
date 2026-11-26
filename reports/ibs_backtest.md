@@ -62,3 +62,31 @@ CAGR 16.4%, Sharpe 1.29, max DD −13%; 2016–21 Sharpe 1.35, 2022–26 Sharpe 
   possible even though the backtest worst was −21.6% at 67%.
 * Backtests fill at the official close; live market orders at 15:58 will
   differ by a few cents. Paper-trade before funding.
+
+## Option B: trading the IBS signal with QQQ options (`tools/backtest_ibs_options.py`)
+
+Same 15:58 signals; Black-Scholes priced with that day's VXN (QQQ implied vol)
+plus put skew; half the bid/ask (0.6% of mid, $0.05-$0.40) paid on every leg
+and side; whole contracts from a $9,119 account; premium per trade = 30% of
+equity. Feb 2020 - Nov 2026, 160 trades.
+
+| Structure | CAGR | Max DD | Win % | Worst trade (premium) | 2026 YTD |
+|---|---|---|---|---|---|
+| 7 DTE, 0.70 delta call | 50.0% | -62% | 65 | -100% | -50% |
+| 14 DTE, 0.70 delta call | 42.4% | -45% | 68 | -100% | -40% |
+| 14 DTE, 0.85 delta call | 43.4%* | -26% | 71 | -63% | -17% |
+| 30 DTE, 0.70 delta call | 35.6% | -27% | 69 | -65% | -19% |
+| 30 DTE, 0.85 delta call | 27.6% | -17% | 71 | -45% | -12% |
+| 60 DTE, 0.70 delta call | 23.2% | -19% | 69 | -44% | -14% |
+| 30 DTE 0.70/0.35 call spread | 24.1% | -22% | 71 | -52% | -7% |
+| *TQQQ shares, 67% (comparison)* | *38.7%* | *-21.6%* | *72* | *-17% (position)* | *+4%* |
+
+Validation against real Alpaca option trades (2024-2026, trades with prints
+near 15:58): 30 DTE model vs real return correlation 0.999 (real +6.7% vs
+model +6.1% per trade); 14 DTE correlation 0.996 but the model was ~3 points
+per trade too optimistic (*so 14 DTE is overstated).
+
+Conclusion: options do not beat TQQQ for this signal. Shorter expiries raise
+return only by raising drawdown and adding -100% trades; option IV falls as
+QQQ bounces (vol crush), which is why 2026 is negative for every option
+structure but positive for TQQQ.
