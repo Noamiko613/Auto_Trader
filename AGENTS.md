@@ -124,7 +124,7 @@ Do not regress these without an explicit user decision:
 .venv\Scripts\python.exe -m py_compile run_live_trader.py src/execution/live_engine.py src/execution/alpaca_executor.py src/execution/trade_logger.py src/strategy/premarket_retest.py
 ```
 
-Expected: all tests pass (50 as of `a2e3052`).
+Expected: all tests pass (56 as of the Nov 26 profitability review).
 
 Known pre-existing issue: running bare `pytest -q` from the repo root also
 collects `test_optimized_portfolio.py`, which needs
@@ -270,6 +270,57 @@ Use `pytest tests -q` unless the data is present.
   reconciliation, and realized R-multiples. The 10-trade sample was too small
   to prove an edge; the code now removes the old loss mechanics, but
   profitability still needs live paper evidence.
+
+## Nov 26 profitability review (replay of the live engine)
+
+- `tools/download_history.py` pulls ~1 year of 1m SIP bars (04:00-16:00 ET) to
+  `data/history/` (git-ignored). `tools/replay_backtest.py` replays them through
+  the real `LiveTradingEngine` (dry-run, all symbols interleaved, live launcher
+  config as `LIVE_PRESET`) and re-prices every fill with
+  `tools/option_model.py` (Black-Scholes on the 1.5%-ITM next-day contract,
+  buy at ask / sell at bid within the executor's $0.15 / 0.75% caps, fees).
+  `--set key=value` overrides engine kwargs; UPPER_CASE keys patch module
+  constants. `tools/research_strategies.py` tests published strategies
+  (noise-area momentum, 5m ORB) with the same cost model and an in/out split.
+- Live config, QQQ+SPY, 2025-11-05..2026-11-25 (266 sessions): 110 trades,
+  37% win, net about $0 after costs (+$2.7k before spread/fees), max DD -$3.6k.
+  108/110 entries are `TYPE_C` continuation; the PM retest fired twice a
+  year. 60/110 trades hit the hard 1R stop; 52% of those had first been
+  +0.5R and 28% +1R. Holding every entry to 15:30 averaged +0.56R vs +0.15R
+  realized. Every variant (trend filter, trim/T1, stops, sizing, rel-volume)
+  loses Nov-May and wins Jun-Nov: the result is regime-driven, not an edge.
+- Published strategies after option costs on the same year: noise-area
+  momentum -$3.3k (+$3.0k frictionless), 5m ORB -$6.2k. Not adopted.
+- Fixes (default behavior): T2 is always beyond T1 (the 2-3R clamp put T2
+  inside a far continuation T1); blow-through exit is pre-T1 only (it used to
+  close profitable runners as BLOWTHROUGH_STOP and trigger the loss lockout);
+  short setups now defer extension expiry to the next 5m bar like longs.
+- New opt-in `breakeven_at_r` / `--breakeven-at-r` (default 0 = off): pre-T1
+  stop to entry after +N R, 1m-close exit `BREAKEVEN_STOP`. At 1.0R the
+  year replay was +$277 with max DD -$2.6k (vs -$3.6k); 0.75R was worse.
+- Sizing note: `risk_budget=200` buys one contract on ~70% of trades, so the
+  T1 trim never happens on them.
+
+## Nov 26 rebuild: IBS mean-reversion trader (new primary strategy)
+
+- Research + tests showed the options retest bot, ORB and noise-area momentum
+  have no edge after costs; daily IBS mean reversion on QQQ does. Full report:
+  `reports/ibs_backtest.md`.
+- Strategy logic: `src/strategy/ibs_reversion.py` (pure, unit-tested). Live
+  daemon: `run_ibs_trader.py` / `start_ibs_trader.bat` (paper by default,
+  decides 2 min before the close incl. early closes, IEX data, broker
+  positions are truth, state in `logs/ibs_state.json`, lock
+  `logs/ibs_trader.lock`, 35% drawdown kill-switch, `--dry-run`, `--once`).
+  Defaults: QQQ signal -> TQQQ, 67% gross, entry IBS<0.10, exit IBS>0.80 or
+  close > prior high.
+- Backtest with the live decision code: `tools/backtest_ibs.py` (1m bars in
+  `data/history_long`, decision at 15:58). Default config Feb 2020-Nov 2026:
+  CAGR 38.7%, Sharpe 1.33, max DD -21.6%, ~24 trades/yr, 72% win.
+- Daily research lab: `tools/daily_lab.py` (10y daily bars in `data/daily`).
+- Live-data gotcha: Alpaca stamps today's daily bar at 00:00 ET, so a daily
+  request ending 09:30 still returns today; filter by date (fixed + verified).
+- The old options daemon (`run_live_trader.py`) is unchanged and still
+  available; do not run both on the same account without deciding capital split.
 
 ## Working agreements / lessons
 

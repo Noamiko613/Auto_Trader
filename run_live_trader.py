@@ -307,6 +307,7 @@ def run_trader(
     enable_t2_trail: bool = True,
     t2_trail_atr: float = 0.5,
     t2_trail_momentum_atr: float = 0.0,
+    breakeven_at_r: float = 0.0,
     max_option_spread: float = 0.15,
     max_option_spread_pct: float = 0.0075,
     min_option_open_interest: int = 100,
@@ -381,6 +382,7 @@ def run_trader(
         f"cont_stop_atr={continuation_stop_atr} "
         f"t2_trail={enable_t2_trail} t2_trail_atr={t2_trail_atr} "
         f"t2_trail_momentum_atr={t2_trail_momentum_atr} "
+        f"breakeven_at_r={breakeven_at_r} "
         f"max_spread={max_option_spread}/{max_option_spread_pct} "
         f"min_oi={min_option_open_interest}"
     )
@@ -437,6 +439,7 @@ def run_trader(
         enable_t2_trail=enable_t2_trail,
         t2_trail_atr=t2_trail_atr,
         t2_trail_momentum_atr=t2_trail_momentum_atr,
+        breakeven_at_r=breakeven_at_r,
         max_option_spread=max_option_spread,
         max_option_spread_pct=max_option_spread_pct,
         min_option_open_interest=min_option_open_interest,
@@ -566,6 +569,7 @@ if __name__ == "__main__":
     parser.add_argument("--no-t2-trail", dest="enable_t2_trail", action="store_false", default=True, help="Disable the trailing take-profit after T2 is hit with momentum")
     parser.add_argument("--t2-trail-atr", type=float, default=0.5, help="Trailing take-profit distance from the best print after T2, in ATR (default: 0.5)")
     parser.add_argument("--t2-trail-momentum-atr", type=float, default=0.0, help="Require the T2 bar close to exceed the target by this many ATR before trailing (default: 0.0)")
+    parser.add_argument("--breakeven-at-r", type=float, default=0.0, help="Move the stop to entry once the trade is this many R in favour before T1; exits on a 1m close back through entry (default: 0 = off)")
     parser.add_argument("--max-option-spread", type=float, default=0.15, help="Max absolute option bid/ask spread in dollars (default: 0.15)")
     parser.add_argument("--max-option-spread-pct", type=float, default=0.0075, help="Max option spread as a fraction of mid (default: 0.0075 = 0.75%%)")
     parser.add_argument("--min-option-oi", type=int, default=100, help="Minimum option open interest (default: 100)")
@@ -608,6 +612,7 @@ if __name__ == "__main__":
         enable_t2_trail=args.enable_t2_trail,
         t2_trail_atr=args.t2_trail_atr,
         t2_trail_momentum_atr=args.t2_trail_momentum_atr,
+        breakeven_at_r=args.breakeven_at_r,
         max_option_spread=args.max_option_spread,
         max_option_spread_pct=args.max_option_spread_pct,
         min_option_open_interest=args.min_option_oi,

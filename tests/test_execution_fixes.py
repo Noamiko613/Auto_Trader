@@ -1322,3 +1322,130 @@ def test_oversized_risk_unit_skips_entry(tmp_path):
     assert asset.state == StrategyState.IDLE
     assert asset.trade_id is None
     assert any("NO SIZE" in m for m in messages)
+
+
+# ─── Profitability-review fixes (Nov 26) ───
+
+
+def test_t2_is_never_inside_t1_when_t1_exceeds_t2_band(tmp_path):
+    """A far T1 (beyond the 2-3R T2 clamp) used to leave T2 inside T1."""
+    engine, _ = make_engine(tmp_path, t2_min_r=2.0, t2_max_r=3.0)
+    asset = arm_long(engine, level=100.0)
+    asset.pmh, asset.pml = 100.0, 99.0
+    asset.max_extension = 106.0  # session HOD far above: T1 ~ 5R
+    ok = engine._execute_entry(
+        asset, fill_price=100.5, level=100.0,
+        bar_time=datetime.datetime(2026, 10, 22, 9, 50), atr=1.0,
+    )
+    assert ok
+    assert asset.target_hod_lod == pytest.approx(106.0)
+    assert asset.target_t2 > asset.target_hod_lod
+
+
+def test_t2_is_never_inside_t1_short(tmp_path):
+    engine, _ = make_engine(tmp_path, t2_min_r=2.0, t2_max_r=3.0)
+    asset = arm_short(engine, level=100.0)
+    asset.pmh, asset.pml = 101.0, 100.0
+    asset.min_extension = 94.0
+    ok = engine._execute_entry(
+        asset, fill_price=99.5, level=100.0,
+        bar_time=datetime.datetime(2026, 10, 22, 9, 50), atr=1.0,
+    )
+    assert ok
+    assert asset.target_t2 < asset.target_hod_lod
+
+
+def test_deep_wick_after_t1_is_trail_not_blowthrough(tmp_path):
+    """After T1 the runner exits on the trail; a profitable deep wick must not
+    be labelled BLOWTHROUGH_STOP or trigger the failed-setup lockout."""
+    engine, messages = make_engine(tmp_path)
+    asset = position(engine, long=True)
+    asset.t1_hit = True
+    asset.contracts_open = 1
+    asset.stop_price = 101.50  # trailed well above entry
+    asset.target_t2 = 105.0
+    engine.atr_history["QQQ"] = [1.0] * 14
+    seed_bars(engine, [
+        bar(f"2026-10-22T09:{m:02d}:00", 101.9, 102.0, 101.8, 101.9) for m in range(30, 50)
+    ])
+    # Wick 0.9 below the stop, close back above it: hold.
+    engine._manage_position(
+        asset, bar("2026-10-22T09:50:00", 101.9, 102.0, 100.6, 101.7), 101.0, 101.5, 1.0
+    )
+    assert asset.state == StrategyState.IN_POSITION
+    # 1-minute close through the trail: TRAIL_STOP, no lockout.
+    engine._manage_position(
+        asset, bar("2026-10-22T09:51:00", 101.7, 101.7, 101.2, 101.3), 101.0, 101.5, 1.0
+    )
+    assert asset.state == StrategyState.IDLE
+    assert not any("BLOWTHROUGH_STOP" in m for m in messages)
+    assert any("TRADE CLOSED (TRAIL_STOP)" in m for m in messages)
+    assert engine.had_loss_today is False
+
+
+def test_short_extension_expiry_waits_for_continuation_5m_bar(tmp_path):
+    """Long and short must behave the same: with continuation on, a fast
+    breakdown cannot expire the setup before the next 5m bar completes."""
+    engine, messages = make_engine(tmp_path)
+    engine.enable_continuation = True
+    asset = arm_short(engine, level=100.0)
+    asset.confirmation_price = 99.7
+    asset.confirmation_low = 99.6
+    asset.confirmation_high = 100.0
+    asset.confirmation_5m_ts = pd.Timestamp("2026-10-22T09:40:00")
+    asset.min_extension = 99.6
+    asset.armed_time = datetime.datetime(2026, 10, 22, 9, 45)
+    engine.atr_history["QQQ"] = [1.0] * 14
+    seed_bars(engine, [
+        bar(f"2026-10-22T09:{m:02d}:00", 100.2, 100.3, 99.6, 99.8) for m in range(30, 45)
+    ])
+    # 09:45 1m bar runs 2 ATR below the confirmation close mid-candle.
+    b = bar("2026-10-22T09:45:00", 99.7, 99.7, 97.6, 97.8)
+    engine._append_bar("QQQ", _normalize_bar(b))
+    engine._check_retest_and_entry(asset, _normalize_bar(b), 99.9, 1.0)
+    assert asset.state == StrategyState.ARMED_A
+    assert not any("Setup expired: price extended" in m for m in messages)
+
+
+def test_breakeven_lock_exits_on_1m_close_through_entry(tmp_path):
+    engine, messages = make_engine(tmp_path, breakeven_at_r=1.0)
+    asset = position(engine, long=True)
+    asset.initial_risk_points = 0.50
+    asset.hard_stop_price = 99.50
+    asset.target_hod_lod = 105.0
+    asset.target_t2 = 106.0
+    engine.atr_history["QQQ"] = [1.0] * 14
+    seed_bars(engine, [
+        bar(f"2026-10-22T09:{m:02d}:00", 100.0, 100.1, 99.9, 100.0) for m in range(30, 46)
+    ])
+    # +1.0R print (100.50): lock to breakeven, still open.
+    engine._manage_position(
+        asset, bar("2026-10-22T09:46:00", 100.1, 100.55, 100.1, 100.4), 100.0, 100.0, 1.0
+    )
+    assert asset.be_locked and asset.stop_price == pytest.approx(100.0)
+    assert asset.state == StrategyState.IN_POSITION
+    # 1m close below entry: exit at breakeven, not a failed setup.
+    engine._manage_position(
+        asset, bar("2026-10-22T09:47:00", 100.3, 100.3, 99.9, 99.95), 100.0, 100.0, 1.0
+    )
+    assert asset.state == StrategyState.IDLE
+    assert any("TRADE CLOSED (BREAKEVEN_STOP)" in m for m in messages)
+
+
+def test_breakeven_lock_off_by_default(tmp_path):
+    engine, messages = make_engine(tmp_path)
+    asset = position(engine, long=True)
+    asset.initial_risk_points = 0.50
+    asset.target_hod_lod = 105.0
+    engine.atr_history["QQQ"] = [1.0] * 14
+    seed_bars(engine, [
+        bar(f"2026-10-22T09:{m:02d}:00", 100.0, 100.1, 99.9, 100.0) for m in range(30, 46)
+    ])
+    engine._manage_position(
+        asset, bar("2026-10-22T09:46:00", 100.1, 100.55, 100.1, 100.4), 100.0, 100.0, 1.0
+    )
+    engine._manage_position(
+        asset, bar("2026-10-22T09:47:00", 100.3, 100.3, 99.97, 99.98), 100.0, 100.0, 1.0
+    )
+    assert not asset.be_locked
+    assert asset.state == StrategyState.IN_POSITION

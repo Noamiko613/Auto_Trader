@@ -158,6 +158,7 @@ class AssetState:
     target_hod_lod: float = 0.0
     target_t2: float = 0.0
     t2_trail_active: bool = False
+    be_locked: bool = False
     t2_trail_best: float = 0.0
     stop_price: float = 0.0
     initial_stop_price: float = 0.0
@@ -219,6 +220,7 @@ class LiveTradingEngine:
         enable_t2_trail: bool = False,
         t2_trail_atr: float = 0.5,
         t2_trail_momentum_atr: float = 0.0,
+        breakeven_at_r: float = 0.0,
         max_option_spread: float = 0.15,
         max_option_spread_pct: float = 0.0075,
         min_option_open_interest: int = 100,
@@ -255,6 +257,11 @@ class LiveTradingEngine:
         self.enable_t2_trail = bool(enable_t2_trail)
         self.t2_trail_atr = max(0.05, float(t2_trail_atr))
         self.t2_trail_momentum_atr = max(0.0, float(t2_trail_momentum_atr))
+        # Pre-T1 profit protection: once the trade has moved this many R in
+        # favour, the stop moves to entry and exits on a 1-minute close back
+        # through it (0 = off). Replay of the live config showed 52% of
+        # hard-stop losers had been +0.5R and 28% +1R before reversing.
+        self.breakeven_at_r = max(0.0, float(breakeven_at_r))
         self.max_option_spread = float(max_option_spread)
         self.max_option_spread_pct = float(max_option_spread_pct)
         self.min_option_open_interest = int(min_option_open_interest)
@@ -1588,7 +1595,20 @@ class LiveTradingEngine:
             extension_anchor = (
                 asset.confirmation_price if asset.confirmation_price > 0 else level
             )
-            if (extension_anchor - asset.min_extension) >= MAX_EXTENSION_ATR * atr:
+            # Mirror the long side: with continuation enabled, a fast
+            # breakdown must not expire the setup on a 1m bar before the next
+            # completed 5m bar can be evaluated for continuation.
+            new_5m_ready = (
+                bar5 is not None
+                and asset.confirmation_5m_ts is not None
+                and bar5["timestamp"] > asset.confirmation_5m_ts
+            )
+            defer_extension = self.enable_continuation and not new_5m_ready
+            if (
+                not defer_extension
+                and (extension_anchor - asset.min_extension)
+                >= MAX_EXTENSION_ATR * atr
+            ):
                 self.log_callback(
                     f"[{asset.symbol}] Setup expired: price extended "
                     f"${extension_anchor - asset.min_extension:.2f} beyond "
@@ -1790,6 +1810,14 @@ class LiveTradingEngine:
         if self.t2_max_r > 0:
             t2_distance = min(t2_distance, self.t2_max_r * risk_points)
         target_t2 = fill_price + (t2_distance if is_long else -t2_distance)
+        # T2 must lie beyond T1. When T1 was extended past the 2-3R band
+        # (continuation T1 floor / large HOD), the clamp put T2 *inside* T1,
+        # so the runner exited at T2 on the same bar T1 printed.
+        min_t2_gap = 0.5 * risk_points
+        if is_long and target_t2 < target_t1 + min_t2_gap:
+            target_t2 = target_t1 + min_t2_gap
+        elif not is_long and target_t2 > target_t1 - min_t2_gap:
+            target_t2 = target_t1 - min_t2_gap
 
         if continuation and is_long:
             entry_reason = (
@@ -2051,14 +2079,23 @@ class LiveTradingEngine:
                 )
                 return
 
-            # 1. Intrabar blow-through backup (caps gap risk).
-            if bar_low <= asset.stop_price - BLOWTHROUGH_ATR * atr:
+            # 1. Intrabar blow-through backup (caps gap risk). Pre-T1 only:
+            # after T1 the runner stop is at/above breakeven and exits on the
+            # 1-minute close, so a deep wick there is a profitable trail exit,
+            # not a failed setup (it used to trigger the loss lockout).
+            if not asset.t1_hit and bar_low <= asset.stop_price - BLOWTHROUGH_ATR * atr:
                 self._exit_trade(
                     asset, current_price, reason="BLOWTHROUGH_STOP", bar_time=bar_time
                 )
                 return
 
-            if not asset.t1_hit:
+            if self._update_breakeven_lock(asset, bar_time):
+                if current_price < asset.stop_price:
+                    self._exit_trade(
+                        asset, current_price, reason="BREAKEVEN_STOP", bar_time=bar_time
+                    )
+                    return
+            elif not asset.t1_hit:
                 # 2. Pre-T1 stop: completed 5-minute close through the stop.
                 if close5 is not None and close5 < asset.stop_price:
                     self._exit_trade(
@@ -2127,13 +2164,19 @@ class LiveTradingEngine:
                 )
                 return
 
-            if bar_high >= asset.stop_price + BLOWTHROUGH_ATR * atr:
+            if not asset.t1_hit and bar_high >= asset.stop_price + BLOWTHROUGH_ATR * atr:
                 self._exit_trade(
                     asset, current_price, reason="BLOWTHROUGH_STOP", bar_time=bar_time
                 )
                 return
 
-            if not asset.t1_hit:
+            if self._update_breakeven_lock(asset, bar_time):
+                if current_price > asset.stop_price:
+                    self._exit_trade(
+                        asset, current_price, reason="BREAKEVEN_STOP", bar_time=bar_time
+                    )
+                    return
+            elif not asset.t1_hit:
                 if close5 is not None and close5 > asset.stop_price:
                     self._exit_trade(
                         asset, current_price, reason="STOP_LOSS", bar_time=bar_time
@@ -2179,6 +2222,41 @@ class LiveTradingEngine:
 
             if asset.t1_hit and not asset.t2_trail_active:
                 self._update_trail(asset, bar5, ema9, bar_time, is_long=False)
+
+    def _update_breakeven_lock(
+        self, asset: AssetState, bar_time: datetime.datetime
+    ) -> bool:
+        """Return True while the pre-T1 breakeven lock governs the stop.
+
+        Activates once MFE reaches ``breakeven_at_r`` x the initial risk unit:
+        the stop moves to the entry price and is checked on 1-minute closes.
+        After T1 the normal runner trail takes over (it is never below
+        breakeven either).
+        """
+        if self.breakeven_at_r <= 0 or asset.t1_hit:
+            return False
+        if not asset.be_locked:
+            risk = asset.initial_risk_points
+            if risk <= 0 or asset.mfe_points < self.breakeven_at_r * risk:
+                return False
+            asset.be_locked = True
+            old_stop = asset.stop_price
+            asset.stop_price = asset.entry_underlying_price
+            msg = (
+                f"[{asset.symbol}] +{self.breakeven_at_r:.2f}R reached before T1; "
+                f"stop {old_stop:.2f} -> breakeven {asset.stop_price:.2f}"
+            )
+            self.log_callback(msg)
+            if asset.trade_id:
+                self.trade_logger.record_event(
+                    trade_id=asset.trade_id,
+                    timestamp=bar_time,
+                    event_type="BREAKEVEN_LOCK",
+                    description=msg,
+                    underlying_price=asset.stop_price,
+                    details={"old_stop": old_stop, "new_stop": asset.stop_price},
+                )
+        return True
 
     def _log_stop_held(
         self,
@@ -2649,6 +2727,11 @@ class LiveTradingEngine:
                 f"Hard 1R capital-protection stop at ${asset.hard_stop_price:.2f} "
                 f"(planned risk ${asset.planned_risk_dollars:.2f})"
             )
+        if reason == "BREAKEVEN_STOP":
+            return (
+                f"Closed back through entry after reaching "
+                f"+{self.breakeven_at_r:.2f}R before T1"
+            )
         if reason == "TRAIL_STOP":
             return f"Runner retraced through the trailing stop at ${asset.stop_price:.2f}"
         if reason == "MAX_LOSS_CAP":
@@ -2684,6 +2767,7 @@ class LiveTradingEngine:
         asset.target_t2 = 0.0
         asset.t2_trail_active = False
         asset.t2_trail_best = 0.0
+        asset.be_locked = False
         asset.banked_trim_pnl = 0.0
         asset.runner_pnl_banked = 0.0
         asset.runner_qty_exited = 0
