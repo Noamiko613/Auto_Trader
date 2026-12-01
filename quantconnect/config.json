@@ -1,8 +1,0 @@
-{
-    "algorithm-language": "Python",
-    "parameters": {
-        "ticker": "SPY",
-        "contract_type": "ITM"
-    },
-    "description": "Premarket Retest Options Strategy with AlgoSeek real options data"
-}

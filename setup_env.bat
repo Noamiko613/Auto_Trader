@@ -36,7 +36,7 @@ if not exist ".env" (
         copy .env.example .env >nul
         echo [!] Created .env from .env.example. Please update your API keys in .env.
     ) else (
-        echo [!] Notice: Remember to copy your .env file containing ALPACA_API_KEY and DATABENTO_API_KEY.
+        echo [!] Notice: Create .env with WEBULL_APP_KEY, WEBULL_APP_SECRET and WEBULL_ACCOUNT_ID.
     )
 )
 
@@ -44,10 +44,9 @@ echo.
 echo =======================================================
 echo [+] Installation successfully completed!
 echo.
-echo To run the live trading daemon:
-echo     start_trader.bat
-echo.
-echo To check status:
-echo     python check_status.py
+echo First check your Webull connection (no orders):
+echo     .venv\Scripts\python.exe run_futures_trader.py --probe
+echo Then paper-run on live data:
+echo     start_futures_trader.bat --dry-run
 echo =======================================================
 pause

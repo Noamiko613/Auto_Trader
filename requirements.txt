@@ -1,15 +1,11 @@
-# Core Data & Analysis
-pandas>=2.0.0
-numpy>=1.24.0
+# Webull futures bot (noise-area intraday momentum)
+webull-openapi-python-sdk>=3.1.2   # bars by time range need 3.1+
 python-dotenv>=1.0.0
 
-# Broker & Execution APIs
-alpaca-py>=0.43.0
-databento>=0.87.0
+# Backtests / research
+pandas>=2.0.0
+numpy>=1.24.0
 yfinance>=0.2.30
 
 # Testing
 pytest>=7.0.0
-
-# Backtesting Engine (Installed directly from GitHub for Python 3.11/3.12/3.13 compatibility)
-git+https://github.com/mementum/backtrader.git

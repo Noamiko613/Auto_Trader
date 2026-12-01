@@ -7,3 +7,6 @@ backtrader_repo/
 .env.*
 !.env.example
 logs/
+
+# local virtualenv
+.venv/

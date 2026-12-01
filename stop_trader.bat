@@ -1,4 +1,4 @@
 @echo off
-echo Stopping Auto_Trader Live Daemon...
-taskkill /FI "WINDOWTITLE eq Auto_Trader Daemon*" /T /F
-echo Auto_Trader Daemon stopped.
+echo Stopping the Webull futures bot...
+taskkill /FI "WINDOWTITLE eq Futures Trader*" /T /F
+echo Stopped. Open positions are NOT closed by this script -- check Webull.
