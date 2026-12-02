@@ -35,7 +35,7 @@ from typing import Callable, Optional
 from zoneinfo import ZoneInfo
 
 from .broker import Broker, OrderState
-from .instruments import FuturesSpec, front_month, session_close
+from .instruments import FuturesSpec, front_month, is_trading_day, next_trading_day, session_close
 from .noise_area import (Bar, NoiseAreaParams, NoiseAreaSession, Signal, build_context,
                          size_contracts, split_sessions)
 from .orderbook import ExecutionParams, marketable_price, plan_entry, still_favourable
@@ -59,6 +59,9 @@ class EngineConfig:
     fill_wait_s: float = 6.0
     poll_s: float = 1.0
     log_dir: Path = Path("logs")
+    prepare_lead_min: int = 20               # load history this long before the open
+    fee_per_side: float = 0.0                # est. commission+fees per contract per side
+    mode: str = "LIVE"                       # LIVE or PAPER, written to the journal
 
 
 @dataclass
@@ -93,6 +96,7 @@ class FuturesEngine:
         self.done_for_day = False
         self.no_trade_reason: Optional[str] = None
         self.pending_exit: Optional[str] = None
+        self.idle_reason: Optional[str] = None
         cfg.log_dir.mkdir(parents=True, exist_ok=True)
         self.journal_path = cfg.log_dir / "futures_trades.jsonl"
         self.state_path = cfg.log_dir / "futures_state.json"
@@ -183,10 +187,39 @@ class FuturesEngine:
         return [b for b in self.data.bars(self.bar_symbol, start, end)
                 if b.start + dt.timedelta(minutes=1) <= now and b.start >= start]
 
+    def prep_dt(self, day: dt.date) -> dt.datetime:
+        return self.open_dt(day) - dt.timedelta(minutes=self.cfg.prepare_lead_min)
+
+    def next_wake(self, now: dt.datetime) -> Optional[dt.datetime]:
+        """When the bot next needs market data, or None if it is active now.
+
+        Idle = weekend/holiday, before the pre-open preparation, or the day is
+        done (or has no trade). No Webull calls are made while idle.
+        """
+        today = now.date()
+        if is_trading_day(today) and now < self.prep_dt(today):
+            return self.prep_dt(today)
+        active_today = (is_trading_day(today) and self.day == today and self.session is not None
+                        and not self.done_for_day)
+        if active_today or (is_trading_day(today) and self.day != today and now < self.close_dt(today)):
+            return None
+        if self.trade is not None or self.pending_exit:
+            return None
+        return self.prep_dt(next_trading_day(today))
+
     def step(self, now: Optional[dt.datetime] = None) -> None:
         now = now or self.clock()
-        if self.day != now.date():
-            self.prepare(now.date())
+        today = now.date()
+        if self.trade is None and not self.pending_exit:
+            if not is_trading_day(today):
+                self.idle_reason = "weekend" if today.weekday() >= 5 else "market holiday"
+                return
+            if self.day != today and (now < self.prep_dt(today) or now >= self.close_dt(today)):
+                self.idle_reason = "before pre-open" if now < self.prep_dt(today) else "session over"
+                return
+        self.idle_reason = None
+        if self.day != today:
+            self.prepare(today)
         if self.session is None or self.done_for_day:
             return
         if self.pending_exit and self.trade is not None:
@@ -390,9 +423,11 @@ class FuturesEngine:
         else:
             exit_px = t.entry_price
             log.error("no exit fill price reported for %s; P&L recorded as 0 -- check Webull", self.symbol)
-        pnl = (exit_px - t.entry_price) * t.side * t.qty * self.spec.point_value if t.entry_price else 0.0
+        gross = (exit_px - t.entry_price) * t.side * t.qty * self.spec.point_value if t.entry_price else 0.0
+        fees = 2 * self.cfg.fee_per_side * t.qty
+        pnl = gross - fees
         self.realized_today += pnl
-        self._journal(t, exit_px, reason, pnl)
+        self._journal(t, exit_px, reason, pnl, gross, fees)
         log.info("EXITED %s %s x%d @ %.2f (%s) pnl=$%.2f day=$%.2f", self.symbol,
                  "LONG" if t.side > 0 else "SHORT", t.qty, exit_px, reason, pnl, self.realized_today)
         self.trade = None
@@ -415,14 +450,17 @@ class FuturesEngine:
         self._save_state()
 
     # ------------------------------------------------------------------ persistence
-    def _journal(self, t: OpenTrade, exit_px: float, reason: str, pnl: float) -> None:
+    def _journal(self, t: OpenTrade, exit_px: float, reason: str, pnl: float,
+                 gross: Optional[float] = None, fees: float = 0.0) -> None:
         last = self.session.last_bar.close if self.session and self.session.last_bar else None
         row = {"date": str(self.day), "symbol": self.symbol, "signal_symbol": self.bar_symbol,
                "signal_entry": round(t.signal_entry, 4), "signal_exit": last,
                "side": "LONG" if t.side > 0 else "SHORT",
                "qty": t.qty, "entry_time": t.entry_time, "entry_price": round(t.entry_price, 4),
                "exit_time": self.clock().isoformat(), "exit_price": round(exit_px, 4),
-               "exit_reason": reason, "pnl_usd": round(pnl, 2), "entry_note": t.entry_note}
+               "exit_reason": reason, "pnl_usd": round(pnl, 2),
+               "gross_usd": round(pnl if gross is None else gross, 2), "fees_usd": round(fees, 2),
+               "mode": self.cfg.mode, "entry_note": t.entry_note}
         with self.journal_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row) + "\n")
 

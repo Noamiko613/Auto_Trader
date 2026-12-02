@@ -80,9 +80,25 @@ the backtested code. Full research and results:
 
 ## Architecture
 
-- `run_futures_trader.py`: daemon, `--probe`, `--dry-run`, `--version`.
-  Writes a STARTUP line, heartbeats every 5 min, and logs to
-  `logs/futures_trader.log`.
+- `run_futures_trader.py`: daemon, `--probe`, `--version`. **Paper is the
+  default; real orders need `--live`** (`--dry-run`/`--paper` are accepted
+  but redundant). Writes a STARTUP line, heartbeats every 5 min with
+  `state=ACTIVE|IDLE next=...`, and logs to `logs/futures_trader.log`.
+  Always-on: it runs until Ctrl+C, the window closes, or `logs/STOP` appears
+  (`stop_trader.bat`). It makes **no Webull calls while idle**: weekends, NYSE
+  holidays (`instruments.market_holidays`), before 09:10 ET (prepares 20 min
+  before the open), and after the day is done. An open trade or a pending
+  exit keeps it active. Webull login is retried with backoff. It keeps
+  Windows from sleeping (`SetThreadExecutionState`). Exit codes: 0 stopped,
+  2 config error, 3 already running; the launcher restarts on anything else.
+- `start_futures_trader.bat`: runs the bot in the current window, restarts
+  it 30 s after a crash, and shows a 10 s warning before `--live`.
+- Paper account: `logs/paper_account.json` (start balance, balance, fees,
+  open position). It survives restarts. A new account starts at $25,000
+  (`--paper-equity`); `--paper-reset` starts over. Fills are QQQ×41 ± 1 tick,
+  with `--fee-per-side` (default $0.62). Journal rows carry `mode`
+  (PAPER/LIVE), `gross_usd`, `fees_usd` and `pnl_usd` (net of the
+  estimated fees, like the backtest).
 - `src/futures/instruments.py`: specs, front-month roll (MNQ rolls 8 days
   before the third-Friday expiry), early closes.
 - `src/futures/noise_area.py`: strategy, context, sizing.
@@ -93,10 +109,12 @@ the backtested code. Full research and results:
   market fills from QQQ × ratio in free mode).
 - `src/futures/engine.py`: daily state machine, execution, journal
   `logs/futures_trades.jsonl`, state `logs/futures_state.json`.
-- `check_status.py` / `check_status.bat`: read-only terminal dashboard
-  (refreshes every 15 s; `--every N`, `--once`). Shows daemon status (lock),
-  mode/code/heartbeat, today's position and realized P&L, next decision time,
-  all-time/month/week stats vs the backtest, last trades, recent events and
+- `check_status.py` / `check_status.bat`: read-only terminal dashboard for
+  a second window (refreshes every 15 s; `--every N`, `--once`; the .bat
+  restarts it after a crash, and a bad refresh is shown and retried). Shows
+  daemon status (lock), mode/code/heartbeat, SLEEPING vs WATCHING, the paper
+  account, today's position and realized P&L, next decision time, stats for
+  the current mode's trades vs the backtest, last trades, recent events and
   errors. It makes no Webull API calls, so it cannot show open P&L.
 - `tools/backtest_futures.py`: runs the live strategy code on 1m CSVs
   (default is the QQQ proxy ×41).
@@ -111,7 +129,7 @@ the backtested code. Full research and results:
 .venv\Scripts\python.exe tools\backtest_futures.py
 ```
 
-Expected: 27 tests pass. The backtest shows 1614 trades, about +$26.5k net,
+Expected: 34 tests pass. The backtest shows 1614 trades, about +$26.5k net,
 max DD about -$3.2k, Sharpe about 1.25 (1 MNQ, Jan 2020 - Nov 2026).
 
 The project `.venv` holds SDK 3.1.2. The global Python has 2.0.2 (used by the
@@ -143,7 +161,7 @@ Webull MCP server), and 2.0.2 cannot fetch bars by time range.
    The futures account showed $0.00 on Dec 1. At ~$55k MNQ notional the 4×
    cap needs about $14k equity for 1 contract; with less, sizing gives 0 and
    live mode never trades.
-3. Run `--dry-run` for at least one session and compare the journal with
+3. Paper-trade (`start_futures_trader.bat`, the default) for at least one session and compare the journal with
    `tools/backtest_futures.py` on the same days.
 4. Webull's test environment (`WEBULL_ENVIRONMENT=uat`) may not support
    futures orders. There is no documented futures paper trading.

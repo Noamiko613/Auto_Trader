@@ -126,3 +126,63 @@ def session_close(spec: FuturesSpec, day: dt.date) -> dt.time:
         if day in early:
             return dt.time(13, 0)
     return spec.session_close
+
+
+# --------------------------------------------------------------------------- trading days
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> dt.date:
+    d = dt.date(year, month, 1)
+    return d + dt.timedelta(days=(weekday - d.weekday()) % 7, weeks=n - 1)
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> dt.date:
+    d = dt.date(year + month // 12, month % 12 + 1, 1) - dt.timedelta(days=1)
+    return d - dt.timedelta(days=(d.weekday() - weekday) % 7)
+
+
+def _easter(year: int) -> dt.date:
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = b // 4, b % 4
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    return dt.date(year, month, (h + l - 7 * m + 114) % 31 + 1)
+
+
+def _observed(d: dt.date) -> dt.date:
+    return d - dt.timedelta(days=1) if d.weekday() == 5 else d + dt.timedelta(days=1) if d.weekday() == 6 else d
+
+
+def market_holidays(year: int) -> set[dt.date]:
+    """NYSE full-day closures (the RTH session the strategy trades)."""
+    days = {
+        _nth_weekday(year, 1, 0, 3),                 # Martin Luther King Jr. Day
+        _nth_weekday(year, 2, 0, 3),                 # Presidents' Day
+        _easter(year) - dt.timedelta(days=2),        # Good Friday
+        _last_weekday(year, 5, 0),                   # Memorial Day
+        _observed(dt.date(year, 7, 4)),              # Independence Day
+        _nth_weekday(year, 9, 0, 1),                 # Labor Day
+        _thanksgiving(year),                         # Thanksgiving
+        _observed(dt.date(year, 12, 25)),            # Christmas
+    }
+    if year >= 2022:
+        days.add(_observed(dt.date(year, 6, 19)))    # Juneteenth
+    ny = dt.date(year, 1, 1)
+    if ny.weekday() != 5:                            # a Saturday New Year is not moved to Friday
+        days.add(_observed(ny))
+    return days
+
+
+def is_trading_day(day: dt.date) -> bool:
+    return day.weekday() < 5 and day not in market_holidays(day.year)
+
+
+def next_trading_day(day: dt.date) -> dt.date:
+    """The first trading day strictly after ``day``."""
+    d = day + dt.timedelta(days=1)
+    while not is_trading_day(d):
+        d += dt.timedelta(days=1)
+    return d

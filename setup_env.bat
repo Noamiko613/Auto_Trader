@@ -46,7 +46,8 @@ echo [+] Installation successfully completed!
 echo.
 echo First check your Webull connection (no orders):
 echo     .venv\Scripts\python.exe run_futures_trader.py --probe
-echo Then paper-run on live data:
-echo     start_futures_trader.bat --dry-run
+echo Then paper-trade on live data (window 1), and watch it (window 2):
+echo     start_futures_trader.bat
+echo     check_status.bat
 echo =======================================================
 pause

@@ -28,9 +28,11 @@ the raw payloads for your account before trading.
 from __future__ import annotations
 
 import datetime as dt
+import json
 import logging
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Optional, Protocol
 from zoneinfo import ZoneInfo
 
@@ -363,14 +365,45 @@ class PaperBroker:
     """
 
     def __init__(self, data_source, point_value: float, equity: float = 50_000.0,
-                 price_fn=None, slippage: float = 0.0):
+                 price_fn=None, slippage: float = 0.0, fee_per_side: float = 0.0,
+                 state_path: Optional[Path] = None, reset: bool = False):
         self.src = data_source
         self.point_value = point_value
         self.price_fn = price_fn
         self.slippage = slippage
+        self.fee_per_side = fee_per_side
+        self.state_path = Path(state_path) if state_path else None
+        self.start_balance = equity
         self._equity = equity
+        self.fees_paid = 0.0
+        self.created = dt.datetime.now(ET).strftime("%Y-%m-%d %H:%M")
         self._pos: dict[str, tuple[int, Optional[float]]] = {}
         self._orders: dict[str, OrderState] = {}
+        if self.state_path and self.state_path.exists() and not reset:
+            self._load()
+        self._save()
+
+    # persistence: the paper account survives restarts (balance, fees, open position)
+    def _load(self) -> None:
+        st = json.loads(self.state_path.read_text(encoding="utf-8"))
+        self.start_balance = float(st["start_balance"])
+        self._equity = float(st["balance"])
+        self.fees_paid = float(st.get("fees_paid", 0.0))
+        self.created = st.get("created", self.created)
+        self._pos = {k: (int(q), a) for k, (q, a) in (st.get("positions") or {}).items() if q}
+
+    def _save(self) -> None:
+        if not self.state_path:
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.state_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps({
+            "start_balance": round(self.start_balance, 2), "balance": round(self._equity, 2),
+            "net_pnl": round(self._equity - self.start_balance, 2), "fees_paid": round(self.fees_paid, 2),
+            "positions": {k: [q, a] for k, (q, a) in self._pos.items() if q},
+            "created": self.created, "updated": dt.datetime.now(ET).strftime("%Y-%m-%d %H:%M:%S"),
+        }, indent=2), encoding="utf-8")
+        tmp.replace(self.state_path)
 
     def bars(self, symbol, start, end):
         return self.src.bars(symbol, start, end)
@@ -408,6 +441,9 @@ class PaperBroker:
         return cid
 
     def _fill(self, symbol, side, qty, price):
+        fee = self.fee_per_side * qty
+        self._equity -= fee
+        self.fees_paid += fee
         q, avg = self._pos.get(symbol, (0, None))
         new_q = q + side * qty
         if q == 0 or (q > 0) == (side > 0):
@@ -417,6 +453,7 @@ class PaperBroker:
             self._equity += closed * (price - avg) * (1 if q > 0 else -1) * self.point_value
             avg = price if new_q and (new_q > 0) != (q > 0) else (avg if new_q else None)
         self._pos[symbol] = (new_q, avg if new_q else None)
+        self._save()
 
     def cancel(self, client_id):
         st = self._orders.get(client_id)

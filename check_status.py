@@ -5,7 +5,8 @@
     python check_status.py --once
 
 Reads logs/futures_trader.log, logs/futures_state.json,
-logs/futures_trades.jsonl and logs/futures_trader.lock.
+logs/futures_trades.jsonl, logs/paper_account.json and logs/futures_trader.lock.
+Performance is shown for the mode the bot runs in (PAPER or LIVE trades).
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
-from src.futures.instruments import SPECS, session_close  # noqa: E402
+from src.futures.instruments import SPECS, is_trading_day, market_holidays, session_close  # noqa: E402
 
 ET = ZoneInfo("America/New_York")
 LOG_DIR = ROOT / "logs"
@@ -127,6 +128,8 @@ def market_status(now: dt.datetime) -> str:
     d = now.date()
     if d.weekday() >= 5:
         return col("WEEKEND - no session", "d")
+    if d in market_holidays(d.year):
+        return col("MARKET HOLIDAY - no session", "d")
     o = dt.datetime.combine(d, SPEC.session_open)
     c = dt.datetime.combine(d, session_close(SPEC, d))
     if now < o:
@@ -138,7 +141,7 @@ def market_status(now: dt.datetime) -> str:
 
 def next_check(now: dt.datetime) -> str:
     d = now.date()
-    if d.weekday() >= 5:
+    if not is_trading_day(d):
         return "-"
     close = dt.datetime.combine(d, session_close(SPEC, d))
     t = dt.datetime.combine(d, dt.time(10, 0))
@@ -178,7 +181,7 @@ def perf(trades: list[dict], since: dt.date | None = None) -> dict:
 
 
 def build_report(now: dt.datetime, running: bool, events: list, state: dict, trades: list[dict],
-                 head: str, width: int = 78) -> str:
+                 head: str, width: int = 78, paper: dict | None = None) -> str:
     L: list[str] = []
     bar = "=" * width
     L += [col(bar, "c"), col(" WEBULL FUTURES BOT  -  noise-area momentum (QQQ signal -> MNQ)", "b"),
@@ -193,12 +196,14 @@ def build_report(now: dt.datetime, running: bool, events: list, state: dict, tra
     if running:
         L.append(f"   Status      {col('RUNNING', 'g', 'b')}")
     else:
-        L.append(f"   Status      {col('STOPPED', 'r', 'b')}   start it:  start_futures_trader.bat  (add --dry-run to paper)")
+        L.append(f"   Status      {col('STOPPED', 'r', 'b')}   start it:  start_futures_trader.bat  (paper; --live = real)")
+    mode = None
     if start:
         msg = start[2]
         mode = kv(msg, "mode")
+        mode = "PAPER" if mode == "DRY-RUN" else mode
         code = kv(msg, "code")
-        L.append(f"   Mode        {col(mode, 'y' if mode == 'DRY-RUN' else 'r', 'b')}   contract {kv(msg, 'contract')}"
+        L.append(f"   Mode        {col(mode, 'y' if mode == 'PAPER' else 'r', 'b')}   contract {kv(msg, 'contract')}"
                  f"   signal {kv(msg, 'signal')}   orders {kv(msg, 'orders')}")
         warn = "" if code == head else col(f"  (workspace is {head} - restart to load it)", "y")
         L.append(f"   Code        {code}{warn}   started {start[0]:%b %d %H:%M}")
@@ -209,6 +214,32 @@ def build_report(now: dt.datetime, running: bool, events: list, state: dict, tra
         stale = running and age > dt.timedelta(minutes=7)
         L.append(f"   Heartbeat   {beats[-1][0]:%H:%M:%S} ({fmt_td(age)} ago)"
                  + (col("  STALE - check the bot window", "r") if stale else ""))
+        if running:
+            hb = beats[-1][2]
+            st = kv(hb, "state")
+            if st == "IDLE":
+                nxt = kv(hb, "next")
+                why = kv(hb, "idle").replace("_", " ")
+                try:
+                    nxt = f"{dt.datetime.fromisoformat(nxt):%a %b %d %H:%M} ET"
+                except ValueError:
+                    pass
+                L.append(f"   Activity    {col('SLEEPING', 'd', 'b')}{'' if why == '?' else f' ({why})'}"
+                         f" - no market data until {nxt}")
+            elif st == "ACTIVE":
+                L.append(f"   Activity    {col('WATCHING THE MARKET', 'g', 'b')} - checks every minute")
+
+    # ---- paper account
+    if mode == "PAPER" and paper:
+        bal, startb = float(paper.get("balance", 0)), float(paper.get("start_balance", 0))
+        ret = (bal / startb - 1) if startb else 0.0
+        L.append(col(" PAPER ACCOUNT (simulated, logs/paper_account.json)", "b"))
+        L.append(f"   Balance     {col(f'${bal:,.2f}', 'b')}   start ${startb:,.2f}   net {money(bal - startb)}"
+                 f" ({ret:+.2%})   fees ${float(paper.get('fees_paid', 0)):,.2f}")
+        pos = paper.get("positions") or {}
+        if pos:
+            L.append("   Holding     " + ", ".join(f"{q:+d} {k} @ {a}" for k, (q, a) in pos.items()))
+        L.append(col(f"   since {paper.get('created', '?')}   updated {paper.get('updated', '?')}", "d"))
 
     # ---- today
     today = now.date()
@@ -244,8 +275,10 @@ def build_report(now: dt.datetime, running: bool, events: list, state: dict, tra
     if skips:
         L.append(col(f"   Last skip   {skips[-1][0]:%H:%M}  {skips[-1][2][15:90]}", "y"))
 
-    # ---- performance
-    L.append(col(" PERFORMANCE (closed trades, logs/futures_trades.jsonl)", "b"))
+    # ---- performance (only the trades of the mode the bot runs in)
+    if mode in ("PAPER", "LIVE"):
+        trades = [r for r in trades if r.get("mode", mode) == mode]
+    L.append(col(f" PERFORMANCE - {mode or 'all'} trades (net of est. fees, logs/futures_trades.jsonl)", "b"))
     if not trades:
         L.append(col("   No closed trades yet.", "d"))
     else:
@@ -292,12 +325,15 @@ def main(argv=None) -> None:
     a = ap.parse_args(argv)
     if os.name == "nt":
         os.system("")  # enable ANSI colours in Windows consoles
-    head = workspace_commit()
     while True:
         now = dt.datetime.now(ET).replace(tzinfo=None)
-        report = build_report(now, daemon_running(), parse_log(read_tail(LOG_DIR / "futures_trader.log")),
-                              load_json(LOG_DIR / "futures_state.json"), load_trades(LOG_DIR / "futures_trades.jsonl"),
-                              head)
+        try:
+            report = build_report(now, daemon_running(), parse_log(read_tail(LOG_DIR / "futures_trader.log")),
+                                  load_json(LOG_DIR / "futures_state.json"),
+                                  load_trades(LOG_DIR / "futures_trades.jsonl"), workspace_commit(),
+                                  paper=load_json(LOG_DIR / "paper_account.json"))
+        except Exception as exc:  # never die on a half-written file; try again next refresh
+            report = col(f" {now:%H:%M:%S} dashboard could not read the logs ({exc!r}); retrying", "r")
         if a.once:
             print(report)
             return
