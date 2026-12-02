@@ -10,3 +10,6 @@ logs/
 
 # local virtualenv
 .venv/
+
+# Webull SDK 2FA token (created by the SDK on first login)
+conf/
