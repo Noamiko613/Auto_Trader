@@ -61,14 +61,32 @@ trend days run (EOD exits), so expect many small losses.
 The live engine and the paper broker replayed the last 6 sessions and matched
 the backtest trade for trade.
 
+## Live data setup: free
+
+The Webull account's OpenAPI permissions (Dec 1 2026):
+- Nasdaq Basic Non-Display: **free** until 08/04/2027.
+- CME Non-Display: $228/month.
+- Nasdaq TotalView: $135/month.
+- OPRA: $4.99/month.
+
+The bot therefore reads **QQQ** 1m bars for its signals, which is exactly the
+data the backtest used, and trades **MNQ** with market orders. No paid data
+is needed. An end-to-end replay of the last 6 sessions in this setup matched
+the backtest trade for trade.
+
+Nasdaq Basic only shows Nasdaq-venue trades. As a proxy for a partial feed,
+the backtest on the free IEX QQQ feed (Dec 2025 - Nov 2026) matched 212 of
+~235 full-feed trades: +$6.2k vs +$5.5k, Sharpe 1.40 vs 1.22.
+
 ## Caveats
 
 * QQQ is a proxy. MNQ also trades overnight and its prices differ slightly
   from QQQ x41. The strategy uses only 09:30-16:00 bars, so the mapping is
   close, but it is not real MNQ data.
-* The order-book execution layer (passive at the touch when queue imbalance
-  is at least 0.3) cannot be backtested without paid depth data. The backtest
-  assumes every fill crosses the spread, so passive fills can only help.
+* In the free setup MNQ is traded with market orders and no book check.
+  The backtest charges 1 tick of slippage per side; MNQ's RTH liquidity
+  normally fills a 1-lot within that. The order-book layer only runs with
+  `--signal none` and paid CME data.
 * Zarattini et al.'s SPY version decayed in an independent 2025-26
   replication. This NQ proxy did not, but monitor live results against the
   backtest before scaling.

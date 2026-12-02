@@ -371,3 +371,145 @@ def test_engine_retries_prepare_and_failed_exit(tmp_path):
     fb.place = real_place
     drive(eng, fb, clock, dt.datetime.combine(TODAY, dt.time(12, 32)), dt.datetime.combine(TODAY, dt.time(12, 33)))
     assert eng.trade is None and eng.pending_exit is None and fb.pos[0] == 0
+
+
+# --------------------------------------------------------------------------- free setup: QQQ signals, MNQ market orders
+RATIO = 41.0
+
+
+class SignalData:
+    """QQQ-level 1m bars (the scenario divided by RATIO), visible only once complete."""
+
+    def __init__(self, bars):
+        self.all = [Bar(b.start, b.open / RATIO, b.high / RATIO, b.low / RATIO, b.close / RATIO, b.volume)
+                    for b in bars]
+        self.now = None
+        self.calls = []
+
+    def bars(self, symbol, start, end):
+        self.calls.append(symbol)
+        return [b for b in self.all if start <= b.start < end
+                and (self.now is None or b.start + dt.timedelta(minutes=1) <= self.now)]
+
+
+class NoBookBroker(FakeBroker):
+    """No futures data: book() is forbidden; MARKET fills at QQQ x 41 + 1 tick."""
+
+    def __init__(self, sig: SignalData, **kw):
+        super().__init__([], **kw)
+        self.sig = sig
+
+    def book(self, symbol, depth=10):
+        raise AssertionError("free mode must not read the futures order book")
+
+    def bars(self, symbol, start, end):
+        raise AssertionError("free mode must read bars from the signal source")
+
+    def place(self, symbol, side, qty, order_type, limit_price=None, stop_price=None, tag=""):
+        cid = f"o{len(self.placed)}"
+        self.placed.append(dict(cid=cid, side=side, qty=qty, type=order_type, limit=limit_price, stop=stop_price))
+        if order_type != "MARKET" or not self.fill:
+            self.orders[cid] = OrderState(cid, "SUBMITTED", 0, None)
+            return cid
+        done = [b for b in self.sig.all if b.start + dt.timedelta(minutes=1) <= self.now]
+        px = MNQ.round_to_tick(done[-1].close * RATIO) + side * MNQ.tick_size
+        q, _ = self.pos
+        self.pos = (q + side * qty, px if q + side * qty else None)
+        self.orders[cid] = OrderState(cid, "FILLED", qty, px)
+        return cid
+
+
+def make_free_engine(tmp_path, sig, broker, **kw):
+    cfg = EngineConfig(spec=MNQ, symbol="MNQZ6", signal_symbol="QQQ", signal_to_contract=RATIO,
+                       max_contracts=1, log_dir=tmp_path, **kw)
+    clock = {"now": None}
+    eng = FuturesEngine(broker, cfg, sleep=lambda s: None, clock=lambda: clock["now"], data=sig)
+    return eng, clock
+
+
+def drive_free(eng, sig, broker, clock, start, end):
+    t = start
+    while t <= end:
+        sig.now = broker.now = clock["now"] = t + dt.timedelta(seconds=3)
+        eng.step(clock["now"])
+        t += dt.timedelta(minutes=1)
+
+
+def test_free_mode_trades_mnq_at_market_from_qqq_signals(tmp_path):
+    sig = SignalData(scenario(reverse_at=150))
+    fb = NoBookBroker(sig)
+    eng, clock = make_free_engine(tmp_path, sig, fb)
+    drive_free(eng, sig, fb, clock, dt.datetime.combine(TODAY, dt.time(9, 25)),
+               dt.datetime.combine(TODAY, dt.time(16, 1)))
+    assert set(sig.calls) == {"QQQ"}
+    types = [p["type"] for p in fb.placed]
+    assert types[:3] == ["MARKET", "STOP_LOSS", "MARKET"]
+    entry_fill = fb.orders["o0"].avg_price
+    assert entry_fill > 15_000                                   # MNQ units, not QQQ
+    assert fb.placed[1]["stop"] == MNQ.round_to_tick(entry_fill * (1 - 0.015))
+    assert fb.placed[1]["cid"] in fb.cancelled and fb.pos[0] == 0
+    row = json.loads((tmp_path / "futures_trades.jsonl").read_text().splitlines()[0])
+    assert row["signal_symbol"] == "QQQ" and row["exit_reason"] == "TRAIL_LONG"
+    assert 300 < row["signal_entry"] < 1000                      # QQQ units
+    exit_fill = fb.orders["o2"].avg_price
+    assert row["pnl_usd"] == pytest.approx((exit_fill - entry_fill) * 2.0)
+
+
+def test_free_mode_sizing_uses_contract_price(tmp_path):
+    sig = SignalData(scenario())
+    fb = NoBookBroker(sig, equity=8_000.0)   # 1 MNQ ~ $41k notional > 4 x $8k
+    eng, clock = make_free_engine(tmp_path, sig, fb)
+    drive_free(eng, sig, fb, clock, dt.datetime.combine(TODAY, dt.time(9, 25)),
+               dt.datetime.combine(TODAY, dt.time(10, 1)))
+    assert fb.placed == []
+
+
+def test_free_mode_restart_keeps_signal_entry(tmp_path):
+    sig = SignalData(scenario())
+    fb = NoBookBroker(sig)
+    eng, clock = make_free_engine(tmp_path, sig, fb)
+    drive_free(eng, sig, fb, clock, dt.datetime.combine(TODAY, dt.time(9, 25)),
+               dt.datetime.combine(TODAY, dt.time(10, 1)))
+    assert eng.trade is not None
+    sig_entry, fill = eng.trade.signal_entry, eng.trade.entry_price
+    eng2, clock2 = make_free_engine(tmp_path, sig, fb)
+    clock2["now"] = sig.now = fb.now = dt.datetime.combine(TODAY, dt.time(10, 7, 3))
+    eng2.step(clock2["now"])
+    assert eng2.trade.signal_entry == sig_entry and eng2.trade.entry_price == fill
+    assert eng2.session.entry_price == sig_entry and eng2.session.position == 1
+
+
+def test_stock_bars_per_day_windows_and_category_fallback():
+    from types import SimpleNamespace
+    from src.futures.broker import StockBars
+
+    calls = []
+
+    def get_batch_history_bar(symbols, cat, timespan, count, real_time_required, start_time, end_time):
+        calls.append((cat, start_time))
+        if cat == "US_STOCK":
+            raise RuntimeError("HTTP 417 category")
+        t0 = dt.datetime.fromtimestamp(start_time / 1000, tz=dt.timezone.utc)
+        rows = [{"time": int((t0 + dt.timedelta(minutes=i)).timestamp() * 1000), "open": 1, "high": 1,
+                 "low": 1, "close": 1, "volume": 1} for i in range(3)]
+        return SimpleNamespace(status_code=200, json=lambda: {"result": [{"symbol": "QQQ", "result": rows}]})
+
+    wb = SimpleNamespace(data=SimpleNamespace(market_data=SimpleNamespace(get_batch_history_bar=get_batch_history_bar)),
+                         _json=lambda r: r.json(), bar_time_is_end=False)
+    sb = StockBars(wb)
+    # Fri Nov 20 -> Mon Nov 23 2026: weekend skipped, one window per weekday.
+    out = sb.bars("QQQ", dt.datetime(2026, 11, 20, 9, 30), dt.datetime(2026, 11, 23, 16, 0))
+    assert sb.category == "US_ETF"
+    assert [c for c, _ in calls] == ["US_STOCK", "US_ETF", "US_ETF"]
+    assert [b.start for b in out][:2] == [dt.datetime(2026, 11, 20, 9, 30), dt.datetime(2026, 11, 20, 9, 31)]
+    assert {b.start.date() for b in out} == {dt.date(2026, 11, 20), dt.date(2026, 11, 23)}
+
+
+def test_paper_broker_market_fill_uses_estimate():
+    from src.futures.broker import PaperBroker
+
+    pb = PaperBroker(None, 2.0, 50_000, price_fn=lambda: 25_000.0, slippage=0.25)
+    cid = pb.place("MNQZ6", +1, 1, "MARKET")
+    assert pb.order(cid).avg_price == 25_000.25 and pb.position("MNQZ6") == (1, 25_000.25)
+    pb.place("MNQZ6", -1, 1, "MARKET")
+    assert pb.position("MNQZ6")[0] == 0 and pb.equity() == pytest.approx(50_000 - 1.0)

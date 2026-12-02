@@ -8,10 +8,19 @@ Per trading day:
      the strategy, and execute its ENTER / EXIT signals.
   3. After the flatten bar: verify flat, cancel working orders, journal.
 
-The strategy decides *what*; this module decides *how*: liquidity gate and
-passive/cross choice from the order book, fill verification (a submitted
-order is not a fill), a resting broker stop at the disaster level, and a
-daily loss limit.
+Two data setups:
+
+* ``signal_symbol`` set (default live setup, e.g. ``QQQ``): the strategy runs
+  on that symbol's 1m bars (Webull's free Nasdaq Basic feed) and the bot
+  trades the futures contract with MARKET orders -- no futures data
+  subscription needed. This is also exactly what was backtested (QQQ bars).
+* ``signal_symbol`` None: the strategy runs on the futures contract's own bars
+  and entries use the order book (liquidity gate, passive vs cross). Needs
+  Webull's paid CME OpenAPI data.
+
+Strategy prices (``session.entry_price``, bands, disaster check) are in signal
+units; trade prices, the broker stop and P&L are in contract units from real
+fills. Fill verification: a submitted order is not a fill.
 """
 from __future__ import annotations
 
@@ -39,6 +48,8 @@ ET = ZoneInfo("America/New_York")
 class EngineConfig:
     spec: FuturesSpec
     symbol: Optional[str] = None             # contract override, e.g. MNQZ6
+    signal_symbol: Optional[str] = None      # e.g. "QQQ": signals from its bars, MARKET orders
+    signal_to_contract: float = 1.0          # price ratio, for sizing only (NQ/QQQ ~ 41)
     params: NoiseAreaParams = field(default_factory=NoiseAreaParams)
     execution: ExecutionParams = field(default_factory=ExecutionParams)
     max_contracts: int = 1
@@ -54,17 +65,20 @@ class EngineConfig:
 class OpenTrade:
     side: int
     qty: int
-    entry_price: float
+    entry_price: float                       # contract units (real fill)
     entry_time: str
     stop_id: Optional[str] = None
     entry_note: str = ""
+    signal_entry: float = 0.0                # signal units (strategy's view)
 
 
 class FuturesEngine:
     def __init__(self, broker: Broker, cfg: EngineConfig,
                  sleep: Callable[[float], None] = time.sleep,
-                 clock: Callable[[], dt.datetime] | None = None):
+                 clock: Callable[[], dt.datetime] | None = None,
+                 data=None):
         self.b = broker
+        self.data = data or broker          # anything with .bars(symbol, start, end)
         self.cfg = cfg
         self.spec = cfg.spec
         self.sleep = sleep
@@ -90,6 +104,14 @@ class FuturesEngine:
     def close_dt(self, day: dt.date) -> dt.datetime:
         return dt.datetime.combine(day, session_close(self.spec, day))
 
+    @property
+    def free_mode(self) -> bool:
+        return self.cfg.signal_symbol is not None
+
+    @property
+    def bar_symbol(self) -> str:
+        return self.cfg.signal_symbol or self.symbol
+
     def prepare(self, day: dt.date) -> None:
         try:
             self._prepare(day)
@@ -103,7 +125,7 @@ class FuturesEngine:
         self.trade, self.realized_today, self.session, self.last_bar_start = None, 0.0, None, None
         self.symbol = self.cfg.symbol or front_month(self.spec.root, day)
         start = self.open_dt(day - dt.timedelta(days=self.cfg.history_calendar_days))
-        bars = self.b.bars(self.symbol, start, self.open_dt(day))
+        bars = self.data.bars(self.bar_symbol, start, self.open_dt(day))
         sessions = split_sessions(bars, self.spec.session_open, lambda d: session_close(self.spec, d))
         prior = [sessions[d] for d in sorted(sessions) if d < day]
         ctx = build_context(prior, self.spec.session_open, self.cfg.params)
@@ -114,8 +136,8 @@ class FuturesEngine:
         self.session = NoiseAreaSession(ctx, self.cfg.params, self.spec.session_open,
                                         session_close(self.spec, day))
         self.start_equity = self.b.equity()
-        log.info("PREPARED %s %s prev_close=%.2f daily_vol=%.4f sigma_minutes=%d equity=%.2f",
-                 day, self.symbol, ctx.prev_close, ctx.daily_vol, len(ctx.sigma), self.start_equity)
+        log.info("PREPARED %s trade=%s signal=%s prev_close=%.2f daily_vol=%.4f sigma_minutes=%d equity=%.2f",
+                 day, self.symbol, self.bar_symbol, ctx.prev_close, ctx.daily_vol, len(ctx.sigma), self.start_equity)
         self._restore_state()
 
     def _restore_state(self) -> None:
@@ -129,12 +151,14 @@ class FuturesEngine:
         saved = self._load_state()
         if qty:
             side = 1 if qty > 0 else -1
-            px = avg or (self.session.last_bar.close if self.session.last_bar else 0.0)
-            self.session.mark_entered(side, saved.get("entry_price", px) if saved else px)
-            self.trade = OpenTrade(side, abs(qty), self.session.entry_price,
-                                   saved.get("entry_time", now.isoformat()) if saved else now.isoformat(),
-                                   saved.get("stop_id") if saved else None, "adopted on restart")
-            log.warning("ADOPTED broker position %s x%d @ %.2f", self.symbol, qty, self.session.entry_price)
+            same = saved if saved and saved.get("side") == side else {}
+            last = self.session.last_bar.close if self.session.last_bar else 0.0
+            sig_px = same.get("signal_entry") or last
+            self.session.mark_entered(side, sig_px)
+            self.trade = OpenTrade(side, abs(qty), same.get("entry_price") or avg or 0.0,
+                                   same.get("entry_time", now.isoformat()),
+                                   same.get("stop_id"), "adopted on restart", sig_px)
+            log.warning("ADOPTED broker position %s x%d @ %.2f", self.symbol, qty, self.trade.entry_price)
             if not self.trade.stop_id:
                 self._place_stop()
         else:
@@ -156,7 +180,7 @@ class FuturesEngine:
         end = min(now.replace(second=0, microsecond=0), self.close_dt(self.day))
         if end <= start:
             return []
-        return [b for b in self.b.bars(self.symbol, start, end)
+        return [b for b in self.data.bars(self.bar_symbol, start, end)
                 if b.start + dt.timedelta(minutes=1) <= now and b.start >= start]
 
     def step(self, now: Optional[dt.datetime] = None) -> None:
@@ -212,9 +236,10 @@ class FuturesEngine:
             qty, avg = 0, None
         if qty and self.trade is None:
             side = 1 if qty > 0 else -1
-            px = avg or self.session.last_bar.close
-            self.session.mark_entered(side, px)
-            self.trade = OpenTrade(side, abs(qty), px, self.clock().isoformat(), entry_note="synced after error")
+            sig_px = self.session.last_bar.close
+            self.session.mark_entered(side, sig_px)
+            self.trade = OpenTrade(side, abs(qty), avg or 0.0, self.clock().isoformat(),
+                                   entry_note="synced after error", signal_entry=sig_px)
             self._place_stop()
         elif not qty:
             self.trade = None
@@ -235,13 +260,35 @@ class FuturesEngine:
     def _enter(self, side: int, ref_price: float) -> None:
         ctx = self.session.ctx
         equity = self.b.equity()
-        qty = size_contracts(equity, ref_price, self.spec.point_value, ctx.daily_vol,
+        contract_px = ref_price * self.cfg.signal_to_contract
+        qty = size_contracts(equity, contract_px, self.spec.point_value, ctx.daily_vol,
                              self.cfg.params, self.cfg.max_contracts)
         if qty <= 0:
             log.info("ENTRY SKIPPED: size 0 (equity %.0f, notional %.0f, daily vol %.4f)",
-                     equity, self.spec.notional(ref_price), ctx.daily_vol)
+                     equity, self.spec.notional(contract_px), ctx.daily_vol)
             self.session.mark_flat()
             return
+        if self.free_mode:
+            filled, avg, note = self._enter_market(side, qty)
+        else:
+            filled, avg, note = self._enter_with_book(side, qty)
+        if filled <= 0:
+            log.warning("ENTRY NOT FILLED; staying flat")
+            self.session.mark_flat()
+            return
+        self.session.mark_entered(side, ref_price)
+        self.trade = OpenTrade(side, filled, avg, self.clock().isoformat(), entry_note=note,
+                               signal_entry=ref_price)
+        log.info("ENTERED %s %s x%d @ %.2f (signal %s @ %.2f)", self.symbol, "LONG" if side > 0 else "SHORT",
+                 filled, avg, self.bar_symbol, ref_price)
+        self._place_stop()
+        self._save_state()
+
+    def _enter_market(self, side: int, qty: int) -> tuple[int, float, str]:
+        st = self._work(self.b.place(self.symbol, side, qty, "MARKET", tag="em"), self.cfg.fill_wait_s * 2)
+        return st.filled_qty, st.avg_price or 0.0, "market"
+
+    def _enter_with_book(self, side: int, qty: int) -> tuple[int, float, str]:
         ex, tick = self.cfg.execution, self.spec.tick_size
         waited = 0.0
         while True:
@@ -253,14 +300,13 @@ class FuturesEngine:
             waited += 2.0
         if not plan.ok:
             log.info("ENTRY SKIPPED: liquidity (%s)", plan.reason)
-            self.session.mark_flat()
-            return
+            return 0, 0.0, ""
         log.info("ENTRY PLAN %s x%d: %s", "LONG" if side > 0 else "SHORT", qty, plan.reason)
         filled, cost = 0, 0.0
         if plan.passive:
             st = self._work(self.b.place(self.symbol, side, qty, "LIMIT", limit_price=plan.limit_price, tag="ep"),
                             ex.passive_wait_s, lambda: not still_favourable(self.b.book(self.symbol), side, ex))
-            filled, cost = st.filled_qty, (st.avg_price or 0) * st.filled_qty
+            filled, cost = st.filled_qty, (st.avg_price or plan.limit_price) * st.filled_qty
         if filled < qty:
             book = self.b.book(self.symbol)
             if book.valid:
@@ -269,24 +315,18 @@ class FuturesEngine:
                                 self.cfg.fill_wait_s)
                 filled += st.filled_qty
                 cost += (st.avg_price or px) * st.filled_qty
-        if filled <= 0:
-            log.warning("ENTRY NOT FILLED; staying flat")
-            self.session.mark_flat()
-            return
-        avg = cost / filled
-        now = self.clock()
-        self.session.mark_entered(side, avg)
-        self.trade = OpenTrade(side, filled, avg, now.isoformat(),
-                               entry_note=f"{'passive' if plan.passive else 'cross'}; {plan.reason}")
-        log.info("ENTERED %s %s x%d @ %.2f", self.symbol, "LONG" if side > 0 else "SHORT", filled, avg)
-        self._place_stop()
-        self._save_state()
+        note = f"{'passive' if plan.passive else 'cross'}; {plan.reason}"
+        return filled, (cost / filled if filled else 0.0), note
 
     def _place_stop(self) -> None:
-        stop = self.session.stop_price
-        if stop is None or self.trade is None:
+        """Rest a STOP_LOSS at the disaster level, priced off the real contract fill."""
+        pct = self.cfg.params.disaster_stop_pct
+        if pct <= 0 or self.trade is None:
             return
-        px = self.spec.round_to_tick(stop)
+        if self.trade.entry_price <= 0:
+            log.error("no fill price for %s; no broker stop (bar-close disaster check still applies)", self.symbol)
+            return
+        px = self.spec.round_to_tick(self.trade.entry_price * (1 - pct * self.trade.side))
         try:
             self.trade.stop_id = self.b.place(self.symbol, -self.trade.side, self.trade.qty, "STOP_LOSS",
                                               stop_price=px, tag="st")
@@ -327,8 +367,8 @@ class FuturesEngine:
         for attempt in range(2):
             if remaining <= 0:
                 break
-            book = self.b.book(self.symbol)
-            if attempt == 0 and book.valid:
+            book = None if self.free_mode else self.b.book(self.symbol)
+            if attempt == 0 and book is not None and book.valid:
                 px = self.spec.round_to_tick(marketable_price(book, -t.side, tick, ex.cross_slippage_ticks))
                 st = self._work(self.b.place(self.symbol, -t.side, remaining, "LIMIT", limit_price=px, tag="xl"),
                                 self.cfg.fill_wait_s)
@@ -345,8 +385,12 @@ class FuturesEngine:
             self._place_stop()
             self._save_state()
             return
-        exit_px = cost / filled if filled and cost else (self.session.last_bar.close if self.session.last_bar else t.entry_price)
-        pnl = (exit_px - t.entry_price) * t.side * t.qty * self.spec.point_value
+        if filled and cost:
+            exit_px = cost / filled
+        else:
+            exit_px = t.entry_price
+            log.error("no exit fill price reported for %s; P&L recorded as 0 -- check Webull", self.symbol)
+        pnl = (exit_px - t.entry_price) * t.side * t.qty * self.spec.point_value if t.entry_price else 0.0
         self.realized_today += pnl
         self._journal(t, exit_px, reason, pnl)
         log.info("EXITED %s %s x%d @ %.2f (%s) pnl=$%.2f day=$%.2f", self.symbol,
@@ -372,7 +416,10 @@ class FuturesEngine:
 
     # ------------------------------------------------------------------ persistence
     def _journal(self, t: OpenTrade, exit_px: float, reason: str, pnl: float) -> None:
-        row = {"date": str(self.day), "symbol": self.symbol, "side": "LONG" if t.side > 0 else "SHORT",
+        last = self.session.last_bar.close if self.session and self.session.last_bar else None
+        row = {"date": str(self.day), "symbol": self.symbol, "signal_symbol": self.bar_symbol,
+               "signal_entry": round(t.signal_entry, 4), "signal_exit": last,
+               "side": "LONG" if t.side > 0 else "SHORT",
                "qty": t.qty, "entry_time": t.entry_time, "entry_price": round(t.entry_price, 4),
                "exit_time": self.clock().isoformat(), "exit_price": round(exit_px, 4),
                "exit_reason": reason, "pnl_usd": round(pnl, 2), "entry_note": t.entry_note}

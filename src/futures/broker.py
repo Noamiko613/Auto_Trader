@@ -15,8 +15,11 @@ Webull facts this module relies on (official SDK ``webull-openapi-python-sdk``
   STOP_LOSS_LIMIT / TRAILING_STOP_LOSS. Combo orders (OCO/OTO/bracket) are
   **not** supported for futures, so the stop is a separate order that the
   engine cancels itself.
-* Futures market data needs a paid OpenAPI subscription (CME bundle or CME
-  for MNQ; Webull "OpenAPI Advanced Quotes").
+* Futures market data needs a paid OpenAPI subscription ("CME Non-Display",
+  $228/month in Dec 2026). The default setup avoids it: signals come from
+  QQQ 1m bars (``market_data.get_batch_history_bar``), covered by the free
+  "Nasdaq Basic Non-Display" OpenAPI permission, and MNQ is traded with
+  MARKET orders, which need no data subscription.
 
 Response field names were taken from Webull's own MCP formatters and are
 parsed defensively. Run ``python run_futures_trader.py --probe`` once to see
@@ -264,11 +267,18 @@ class WebullBroker:
     def order(self, client_id: str) -> OrderState:
         return parse_order(self._json(self.trade.order_v3.get_order_detail(self.account_id, client_id)), client_id)
 
-    def probe(self, root: str, symbol: str) -> dict:
+    def probe(self, root: str, symbol: str, signal_symbol: Optional[str] = None) -> dict:
         """Raw payloads for a first-run sanity check (no orders)."""
         now = dt.datetime.now(ET).replace(tzinfo=None, second=0, microsecond=0)
         res: dict[str, Any] = {}
-        calls = {
+        calls = {}
+        if signal_symbol:
+            for cat in StockBars.CATEGORIES:
+                calls[f"signal_bars_last5_{cat}"] = (lambda c=cat: self.data.market_data.get_batch_history_bar(
+                    [signal_symbol], c, "M1", count="5"))
+                calls[f"signal_snapshot_{cat}"] = (lambda c=cat: self.data.market_data.get_snapshot(
+                    signal_symbol, c))
+        calls.update({
             "accounts": lambda: self.trade.account_v2.get_account_list(),
             "balance": lambda: self.trade.account_v2.get_account_balance(self.account_id),
             "positions": lambda: self.trade.account_v2.get_account_position(self.account_id),
@@ -277,7 +287,7 @@ class WebullBroker:
                 symbol, self.CATEGORY, "M1", count="5", real_time_required=False),
             "depth": lambda: self.data.futures_market_data.get_futures_depth(symbol, self.CATEGORY, depth=5),
             "ticks": lambda: self.data.futures_market_data.get_futures_tick(symbol, self.CATEGORY, count="5"),
-        }
+        })
         for k, fn in calls.items():
             try:
                 res[k] = self._json(fn())
@@ -285,6 +295,57 @@ class WebullBroker:
                 res[k] = f"ERROR: {exc}"
         res["local_time_et"] = now.isoformat()
         return res
+
+
+class StockBars:
+    """1m RTH bars for a stock/ETF signal symbol (e.g. QQQ) from Webull.
+
+    Requests one 09:30-16:00 window per weekday (<= 390 bars, under the
+    1200-bar cap) instead of paging through nights and weekends. The category
+    QQQ needs (US_STOCK or US_ETF) is not documented, so the first one that
+    returns bars is remembered.
+    """
+    CATEGORIES = ("US_STOCK", "US_ETF")
+
+    def __init__(self, wb: "WebullBroker", open_t: dt.time = dt.time(9, 30), close_t: dt.time = dt.time(16, 0)):
+        self.wb = wb
+        self.open_t, self.close_t = open_t, close_t
+        self.category: Optional[str] = None
+
+    def _fetch(self, symbol: str, start: dt.datetime, end: dt.datetime) -> list[Bar]:
+        ms = lambda t: int(t.replace(tzinfo=ET).timestamp() * 1000)
+        cats = [self.category] if self.category else list(self.CATEGORIES)
+        last_exc: Optional[Exception] = None
+        for cat in cats:
+            try:
+                resp = self.wb.data.market_data.get_batch_history_bar(
+                    [symbol], cat, "M1", count="1200", real_time_required=False,
+                    start_time=ms(start), end_time=ms(end))
+                bars = parse_bars(self.wb._json(resp), self.wb.bar_time_is_end)
+            except Exception as exc:
+                last_exc = exc
+                continue
+            if bars or self.category:
+                if not self.category and bars:
+                    self.category = cat
+                    log.info("signal %s bars use category %s", symbol, cat)
+                return bars
+        if last_exc and not self.category:
+            raise last_exc
+        return []
+
+    def bars(self, symbol: str, start: dt.datetime, end: dt.datetime) -> list[Bar]:
+        out: list[Bar] = []
+        d = start.date()
+        while d <= end.date():
+            if d.weekday() < 5:
+                lo = max(start, dt.datetime.combine(d, self.open_t))
+                hi = min(end, dt.datetime.combine(d, self.close_t))
+                if lo < hi:
+                    out.extend(b for b in self._fetch(symbol, lo, hi) if lo <= b.start < hi)
+            d += dt.timedelta(days=1)
+        keep = {b.start: b for b in out}
+        return [keep[k] for k in sorted(keep)]
 
 
 # --------------------------------------------------------------------------- paper
@@ -295,11 +356,18 @@ class PaperBroker:
     limits never fill (so the engine always exercises its cross fallback);
     MARKET fills at the touch; stops rest and are never triggered here -- the
     strategy's own disaster-stop signal flattens instead.
+
+    Without futures data (``price_fn`` given), MARKET orders fill at
+    ``price_fn()`` -- in the free setup that is the last QQQ close x 41, an
+    *estimate* of the MNQ price, so paper P&L is approximate.
     """
 
-    def __init__(self, data_source, point_value: float, equity: float = 50_000.0):
+    def __init__(self, data_source, point_value: float, equity: float = 50_000.0,
+                 price_fn=None, slippage: float = 0.0):
         self.src = data_source
         self.point_value = point_value
+        self.price_fn = price_fn
+        self.slippage = slippage
         self._equity = equity
         self._pos: dict[str, tuple[int, Optional[float]]] = {}
         self._orders: dict[str, OrderState] = {}
@@ -320,6 +388,12 @@ class PaperBroker:
         cid = new_client_id(tag)
         if order_type == "STOP_LOSS":
             self._orders[cid] = OrderState(cid, "SUBMITTED", 0, None)
+            return cid
+        if order_type == "MARKET" and self.price_fn is not None:
+            px = self.price_fn() + side * self.slippage
+            self._fill(symbol, side, qty, px)
+            self._orders[cid] = OrderState(cid, "FILLED", qty, px)
+            log.info("PAPER FILL %s %s x%d @ %.4f (estimated)", symbol, "BUY" if side > 0 else "SELL", qty, px)
             return cid
         bk = self.book(symbol)
         touch = bk.best_ask if side > 0 else bk.best_bid

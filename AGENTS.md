@@ -8,9 +8,30 @@ reintroduce Alpaca or the old strategies on this branch.
 ## Mission
 
 Trade CME micro futures through the Webull OpenAPI with **noise-area intraday
-momentum** (Zarattini, Aziz & Barbon 2024). Use the order book for execution
-quality, not as a signal. Keep live behavior identical to the backtested
-code. Full research and results: `reports/futures_noise_area.md`.
+momentum** (Zarattini, Aziz & Barbon 2024). Keep live behavior identical to
+the backtested code. Full research and results:
+`reports/futures_noise_area.md`.
+
+## Data setup (decided by the user, Dec 1 2026)
+
+- **Default, free:** signals come from **QQQ** 1m bars through Webull's
+  OpenAPI. The account's "Nasdaq Basic Non-Display" OpenAPI permission is
+  free until 08/04/2027. **MNQ** is traded with **MARKET** orders, which need
+  no data subscription. This matches the backtest exactly: the backtest runs
+  on QQQ bars.
+- Webull "CME Non-Display" OpenAPI data costs $228/month. The user declined
+  it because it would eat about half the expected profit on 1 MNQ. The
+  account's free "CME Group Futures Level 2" is Terminal/app-only and does
+  **not** cover the API.
+- `--signal none` switches to MNQ's own bars plus order-book entries. This
+  requires the paid CME data. Keep that path working but not default.
+- QQQ vs MNQ: same index and the same % moves intraday. Price ratio is ~41
+  (`--signal-ratio`, used only for sizing and dry-run fills). Strategy prices
+  (bands, disaster check, `signal_entry`) are QQQ units. Fills, the broker
+  stop and P&L are MNQ units from real fills.
+- Feed check: on Dec 2025 - Nov 2026, full-SIP QQQ vs free IEX QQQ gave 212
+  identical trades out of ~235 and a similar result (+$5.5k vs +$6.2k).
+  Nasdaq Basic is also a partial feed; expect similar small differences.
 
 ## Strategy rules (src/futures/noise_area.py, shared by live and backtest)
 
@@ -34,6 +55,12 @@ code. Full research and results: `reports/futures_noise_area.md`.
 
 - A submitted order is not a fill. Poll the order, cancel any remainder, and
   re-check once after the cancel.
+- Free mode: entries and exits are MARKET orders and the futures book is
+  never read. The broker stop is placed at the MNQ fill × (1 ∓ 1.5%). With
+  no fill price there is no broker stop, and the bar-close disaster check on
+  QQQ still applies.
+- The rules below for the gate, passive entries and marketable limits apply
+  only to `--signal none` (book mode).
 - Entry liquidity gate: spread ≤ 2 ticks, opposing top-5 depth ≥ 3× qty.
   Wait up to 20s, then skip.
 - Entry: post at our touch when top-of-book imbalance favors us by ≥ 0.3,
@@ -60,8 +87,10 @@ code. Full research and results: `reports/futures_noise_area.md`.
   before the third-Friday expiry), early closes.
 - `src/futures/noise_area.py`: strategy, context, sizing.
 - `src/futures/orderbook.py`: book metrics, liquidity gate, entry plan.
-- `src/futures/broker.py`: `WebullBroker` (SDK ≥ 3.1.2), defensive payload
-  parsers, `PaperBroker`.
+- `src/futures/broker.py`: `WebullBroker` (SDK ≥ 3.1.2), `StockBars` (QQQ
+  1m bars, one 09:30-16:00 request per weekday, US_STOCK/US_ETF category
+  auto-detect), defensive payload parsers, `PaperBroker` (estimated MNQ
+  market fills from QQQ × ratio in free mode).
 - `src/futures/engine.py`: daily state machine, execution, journal
   `logs/futures_trades.jsonl`, state `logs/futures_state.json`.
 - `tools/backtest_futures.py`: runs the live strategy code on 1m CSVs
@@ -77,7 +106,7 @@ code. Full research and results: `reports/futures_noise_area.md`.
 .venv\Scripts\python.exe tools\backtest_futures.py
 ```
 
-Expected: 19 tests pass. The backtest shows 1614 trades, about +$26.5k net,
+Expected: 24 tests pass. The backtest shows 1614 trades, about +$26.5k net,
 max DD about -$3.2k, Sharpe about 1.25 (1 MNQ, Jan 2020 - Nov 2026).
 
 The project `.venv` holds SDK 3.1.2. The global Python has 2.0.2 (used by the
@@ -88,10 +117,12 @@ Webull MCP server), and 2.0.2 cannot fetch bars by time range.
 1. Webull credentials go in `.env` (`WEBULL_APP_KEY`, `WEBULL_APP_SECRET`,
    `WEBULL_ACCOUNT_ID`). The account must be futures-enabled and the CME
    OpenAPI market-data subscription active.
-2. Run `--probe`. Confirm the contract symbol format (`MNQZ6`), the bar
-   `time` stamping (`WEBULL_BAR_TIME=start|end`), and the position/balance
-   field names. The parsers follow Webull's MCP formatters but are unverified
-   against a live account.
+2. Run `--probe`. Confirm that QQQ bars come back (and under which
+   category), the contract symbol format (`MNQZ6`), the bar `time` stamping
+   (`WEBULL_BAR_TIME=start|end`), and the position/balance field names.
+   Futures data errors are expected without CME data. Also check whether
+   Webull's historical QQQ bars are Nasdaq-only or consolidated. The parsers
+   follow Webull's MCP formatters but are unverified against a live account.
 3. Run `--dry-run` for at least one session and compare the journal with
    `tools/backtest_futures.py` on the same days.
 4. Webull's test environment (`WEBULL_ENVIRONMENT=uat`) may not support

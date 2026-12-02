@@ -4,6 +4,11 @@
     python run_futures_trader.py --dry-run          # real Webull data, simulated fills
     python run_futures_trader.py                    # live orders on WEBULL_ACCOUNT_ID
 
+Default data setup (free): signals from QQQ 1m bars via Webull's free "Nasdaq
+Basic Non-Display" OpenAPI permission; MNQ traded with MARKET orders. With
+Webull's paid "CME Non-Display" data, ``--signal none`` runs on MNQ's own bars
+and uses the MNQ order book for entries.
+
 Environment (.env in the project root):
     WEBULL_APP_KEY, WEBULL_APP_SECRET, WEBULL_ACCOUNT_ID
     WEBULL_REGION_ID=us        WEBULL_ENVIRONMENT=prod|uat
@@ -26,7 +31,7 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
-from src.futures.broker import PaperBroker, WebullBroker  # noqa: E402
+from src.futures.broker import PaperBroker, StockBars, WebullBroker  # noqa: E402
 from src.futures.engine import EngineConfig, FuturesEngine  # noqa: E402
 from src.futures.instruments import SPECS, front_month, session_close  # noqa: E402
 from src.futures.noise_area import NoiseAreaParams  # noqa: E402
@@ -101,6 +106,11 @@ def parse_args(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", default="MNQ", choices=sorted(SPECS))
     ap.add_argument("--contract", help="override the front-month contract, e.g. MNQZ6")
+    ap.add_argument("--signal", default="QQQ",
+                    help="symbol whose 1m bars drive the strategy (default QQQ, free data); "
+                         "'none' = the futures contract's own bars + order book (paid CME data)")
+    ap.add_argument("--signal-ratio", type=float, default=41.0,
+                    help="contract price / signal price, used only for sizing and dry-run fills (NQ/QQQ ~ 41)")
     ap.add_argument("--dry-run", action="store_true", help="Webull data, simulated fills, no orders")
     ap.add_argument("--paper-equity", type=float, default=50_000.0)
     ap.add_argument("--probe", action="store_true", help="print raw Webull payloads and exit")
@@ -130,33 +140,54 @@ def main(argv=None) -> None:
     spec = SPECS[args.root]
     if not spec.validated and not args.allow_unvalidated:
         sys.exit(f"{args.root} is not validated: {spec.note}\nPass --allow-unvalidated to trade it anyway.")
+    signal = None if args.signal.lower() == "none" else args.signal.upper()
+    if signal and spec.root != "MNQ":
+        sys.exit(f"--signal {signal} only proxies MNQ (Nasdaq-100); use --signal none for {spec.root}")
     today = dt.datetime.now(ET).date()
     symbol = args.contract or front_month(spec.root, today)
 
     if args.probe:
         wb = make_webull()
-        print(json.dumps(wb.probe(spec.root, symbol), indent=2, default=str)[:20000])
-        print(f"\nExpected front month for {today}: {symbol}. Check that it appears under 'contracts',\n"
-              "and compare the last bar 'time' in 'bars_last5' with local_time_et to set WEBULL_BAR_TIME.")
+        print(json.dumps(wb.probe(spec.root, symbol, signal), indent=2, default=str)[:30000])
+        print(f"\nExpected front month for {today}: {symbol}. Check that it appears under 'contracts'.\n"
+              f"Signal bars: one of the signal_bars_last5_* entries must hold {signal} bars; compare its\n"
+              "last bar 'time' with local_time_et to set WEBULL_BAR_TIME (start or end).\n"
+              "Futures bars/depth/ticks errors are expected without the paid CME Non-Display data.")
         return
 
     setup_logging()
     lock = acquire_lock()  # noqa: F841 - held for process lifetime
     wb = make_webull()
-    broker = PaperBroker(wb, spec.point_value, args.paper_equity) if args.dry_run else wb
+    data = StockBars(wb, spec.session_open, spec.session_close) if signal else wb
+    if args.dry_run:
+        price_fn = None
+        if signal:
+            def price_fn():
+                now = dt.datetime.now(ET).replace(tzinfo=None)
+                recent = data.bars(signal, now - dt.timedelta(minutes=10), now)
+                if not recent:
+                    raise RuntimeError(f"no recent {signal} bar for a dry-run fill")
+                return spec.round_to_tick(recent[-1].close * args.signal_ratio)
+        broker = PaperBroker(wb, spec.point_value, args.paper_equity, price_fn=price_fn,
+                             slippage=spec.tick_size)
+    else:
+        broker = wb
     params = NoiseAreaParams(lookback=args.lookback, check_every=args.check_every,
                              disaster_stop_pct=args.disaster_stop_pct, sizing=args.sizing,
                              target_daily_vol=args.target_vol, max_leverage=args.max_leverage)
     execp = ExecutionParams(max_spread_ticks=args.max_spread_ticks, passive_imbalance=args.passive_imbalance)
-    cfg = EngineConfig(spec=spec, symbol=args.contract, params=params, execution=execp,
+    cfg = EngineConfig(spec=spec, symbol=args.contract, signal_symbol=signal,
+                       signal_to_contract=args.signal_ratio if signal else 1.0,
+                       params=params, execution=execp,
                        max_contracts=args.max_contracts, max_daily_loss_pct=args.max_daily_loss_pct,
                        log_dir=LOG_DIR)
     log = logging.getLogger("futures")
-    log.info("STARTUP code=%s mode=%s root=%s contract=%s session=%s-%s params=%s exec=%s max_contracts=%d "
-             "env=%s", git_commit(), "DRY-RUN" if args.dry_run else "LIVE", spec.root, symbol,
+    log.info("STARTUP code=%s mode=%s root=%s contract=%s signal=%s orders=%s session=%s-%s params=%s exec=%s "
+             "max_contracts=%d env=%s", git_commit(), "DRY-RUN" if args.dry_run else "LIVE", spec.root, symbol,
+             signal or "contract", "MARKET" if signal else "book-aware LIMIT",
              spec.session_open, session_close(spec, today), params, execp, args.max_contracts,
              os.environ.get("WEBULL_ENVIRONMENT", "prod"))
-    engine = FuturesEngine(broker, cfg)
+    engine = FuturesEngine(broker, cfg, data=data)
     last_beat = 0.0
     while True:
         try:
