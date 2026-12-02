@@ -93,6 +93,11 @@ the backtested code. Full research and results:
   market fills from QQQ × ratio in free mode).
 - `src/futures/engine.py`: daily state machine, execution, journal
   `logs/futures_trades.jsonl`, state `logs/futures_state.json`.
+- `check_status.py` / `check_status.bat`: read-only terminal dashboard
+  (refreshes every 15 s; `--every N`, `--once`). Shows daemon status (lock),
+  mode/code/heartbeat, today's position and realized P&L, next decision time,
+  all-time/month/week stats vs the backtest, last trades, recent events and
+  errors. It makes no Webull API calls, so it cannot show open P&L.
 - `tools/backtest_futures.py`: runs the live strategy code on 1m CSVs
   (default is the QQQ proxy ×41).
 - `tools/futures_research.py`: research comparisons (last-half-hour
@@ -106,7 +111,7 @@ the backtested code. Full research and results:
 .venv\Scripts\python.exe tools\backtest_futures.py
 ```
 
-Expected: 24 tests pass. The backtest shows 1614 trades, about +$26.5k net,
+Expected: 27 tests pass. The backtest shows 1614 trades, about +$26.5k net,
 max DD about -$3.2k, Sharpe about 1.25 (1 MNQ, Jan 2020 - Nov 2026).
 
 The project `.venv` holds SDK 3.1.2. The global Python has 2.0.2 (used by the
