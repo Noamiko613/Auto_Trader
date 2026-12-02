@@ -134,8 +134,15 @@ Webull MCP server), and 2.0.2 cannot fetch bars by time range.
    Prices and volumes match Yahoo's consolidated 1m bars (e.g. 15:55 vol
    273,824 vs 273,849), so the history is consolidated, not Nasdaq-only.
    `parse_bars` handles the nested `result[].result[]` payload. The futures
-   account is the one with `account_class: FUTURES`. Still to check: the
-   `contracts`, balance and position fields.
+   account is the one with `account_class: FUTURES`. Contracts list `MNQZ6`
+   (expires 2026-12-18, matches `approx_expiry`; the bot rolls to MNQH7 on
+   Dec 11). Balance has `total_net_liquidation_value`, which `parse_equity`
+   reads. Futures bars/depth/ticks return 403 `MARKET_DATA_NOT_SUBSCRIBED`, as
+   expected. Still unverified until the first position or order exists: the
+   position and order-detail field names.
+   The futures account showed $0.00 on Dec 1. At ~$55k MNQ notional the 4×
+   cap needs about $14k equity for 1 contract; with less, sizing gives 0 and
+   live mode never trades.
 3. Run `--dry-run` for at least one session and compare the journal with
    `tools/backtest_futures.py` on the same days.
 4. Webull's test environment (`WEBULL_ENVIRONMENT=uat`) may not support
