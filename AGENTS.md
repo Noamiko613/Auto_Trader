@@ -128,6 +128,14 @@ Webull MCP server), and 2.0.2 cannot fetch bars by time range.
    Futures data errors are expected without CME data. Also check whether
    Webull's historical QQQ bars are Nasdaq-only or consolidated. The parsers
    follow Webull's MCP formatters but are unverified against a live account.
+   **Verified Dec 1 2026 (first probe):** QQQ bars come back under `US_STOCK`
+   with `delay_minutes: 0`. `time` is UTC and marks the bar **start** (the last
+   RTH bar is 20:59Z = 15:59 ET), so `WEBULL_BAR_TIME=start` is correct.
+   Prices and volumes match Yahoo's consolidated 1m bars (e.g. 15:55 vol
+   273,824 vs 273,849), so the history is consolidated, not Nasdaq-only.
+   `parse_bars` handles the nested `result[].result[]` payload. The futures
+   account is the one with `account_class: FUTURES`. Still to check: the
+   `contracts`, balance and position fields.
 3. Run `--dry-run` for at least one session and compare the journal with
    `tools/backtest_futures.py` on the same days.
 4. Webull's test environment (`WEBULL_ENVIRONMENT=uat`) may not support
